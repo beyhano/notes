@@ -4,10 +4,12 @@
 //! Editing uses `lopdf` for page-tree, annotation, and content manipulation.
 //! Text stamping embeds the bundled Noto Sans TrueType font as a Type0 font
 //! with a ToUnicode CMap so stamped text is visible, selectable, and
-//! extractable. Merging uses Poppler's `pdfunite` with a temporary output in
-//! the same directory followed by an atomic rename.
+//! extractable. Merging deep-copies the source page object graphs in-process
+//! with `lopdf` (preserving annotations, resources, and app stamp metadata),
+//! falling back to Poppler's `pdfunite` only for documents `lopdf` cannot
+//! import. Saves use a temporary sibling file followed by an atomic rename.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,8 @@ const TEXT_MAX_SIZE: f32 = 200.0;
 const DEFAULT_TEXT_SIZE: f32 = 14.0;
 const TEXT_FONT_RESOURCE_PREFIX: &str = "NotesText";
 const TEXT_STAMPS_KEY: &[u8] = b"NotesTextStamps";
+const MAX_MERGE_OBJECTS: usize = 500_000;
+const MAX_MERGE_DEPTH: usize = 256;
 
 fn parse_error(message: impl AsRef<str>) -> CoreError {
     let text = message.as_ref();
@@ -515,6 +519,162 @@ fn flatten_page_tree(document: &mut LopdfDocument) -> Result<(ObjectId, Vec<Obje
     let page_ids: Vec<ObjectId> = pages.iter().map(|(page_id, _)| *page_id).collect();
     update_root_kids(document, root_id, &page_ids)?;
     Ok((root_id, page_ids))
+}
+
+struct MergeCopyContext {
+    page_map: HashMap<ObjectId, ObjectId>,
+    remap: HashMap<ObjectId, ObjectId>,
+    skip_ids: HashSet<ObjectId>,
+    budget: usize,
+}
+
+fn merge_remap_object(
+    merged: &mut LopdfDocument,
+    source: &LopdfDocument,
+    object: &Object,
+    context: &mut MergeCopyContext,
+    depth: usize,
+) -> Result<Object> {
+    if depth > MAX_MERGE_DEPTH {
+        return Err(parse_error("PDF merge nesting exceeds limit"));
+    }
+    match object {
+        Object::Reference(old_id) => {
+            merge_remap_reference(merged, source, *old_id, context, depth + 1)
+        }
+        Object::Array(array) => {
+            let mut copied = Vec::with_capacity(array.len());
+            for item in array {
+                copied.push(merge_remap_object(
+                    merged,
+                    source,
+                    item,
+                    context,
+                    depth + 1,
+                )?);
+            }
+            Ok(Object::Array(copied))
+        }
+        Object::Dictionary(dictionary) => Ok(Object::Dictionary(merge_remap_dictionary(
+            merged,
+            source,
+            dictionary,
+            context,
+            depth + 1,
+        )?)),
+        Object::Stream(stream) => {
+            let mut copied = stream.clone();
+            copied.dict = merge_remap_dictionary(merged, source, &stream.dict, context, depth + 1)?;
+            copied.start_position = None;
+            copied
+                .dict
+                .set("Length", Object::Integer(copied.content.len() as i64));
+            Ok(Object::Stream(copied))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn merge_remap_reference(
+    merged: &mut LopdfDocument,
+    source: &LopdfDocument,
+    old_id: ObjectId,
+    context: &mut MergeCopyContext,
+    depth: usize,
+) -> Result<Object> {
+    if let Some(new_page_id) = context.page_map.get(&old_id) {
+        return Ok(Object::Reference(*new_page_id));
+    }
+    if context.skip_ids.contains(&old_id) {
+        return Ok(Object::Null);
+    }
+    if let Some(new_id) = context.remap.get(&old_id) {
+        return Ok(Object::Reference(*new_id));
+    }
+    if context.budget == 0 {
+        return Err(parse_error("PDF merge exceeds object limit"));
+    }
+    context.budget -= 1;
+    let new_id = merged.try_new_object_id().map_err(lopdf_error)?;
+    context.remap.insert(old_id, new_id);
+    let Some(source_object) = source.objects.get(&old_id) else {
+        return Err(parse_error(format!(
+            "source PDF is missing referenced object {old_id:?}"
+        )));
+    };
+    let copied = merge_remap_object(merged, source, source_object, context, depth + 1)?;
+    merged.objects.insert(new_id, copied);
+    Ok(Object::Reference(new_id))
+}
+
+fn merge_remap_dictionary(
+    merged: &mut LopdfDocument,
+    source: &LopdfDocument,
+    dictionary: &Dictionary,
+    context: &mut MergeCopyContext,
+    depth: usize,
+) -> Result<Dictionary> {
+    let mut copied = Dictionary::new();
+    for (key, value) in dictionary.iter() {
+        if let Object::Reference(old_id) = value
+            && context.skip_ids.contains(old_id)
+            && !context.page_map.contains_key(old_id)
+        {
+            continue;
+        }
+        let mapped = merge_remap_object(merged, source, value, context, depth + 1)?;
+        copied.set(key.clone(), mapped);
+    }
+    Ok(copied)
+}
+
+fn merge_pages_in_process(
+    merged: &mut LopdfDocument,
+    source: &LopdfDocument,
+    source_pages: &[ObjectId],
+    source_root: ObjectId,
+    source_catalog: Option<ObjectId>,
+) -> Result<()> {
+    let (root_id, mut page_ids) = flatten_page_tree(merged)?;
+    let mut skip_ids = HashSet::new();
+    skip_ids.insert(source_root);
+    if let Some(catalog) = source_catalog {
+        skip_ids.insert(catalog);
+    }
+    let mut page_map = HashMap::new();
+    let mut new_page_ids = Vec::with_capacity(source_pages.len());
+    for old_id in source_pages {
+        let new_id = merged.try_new_object_id().map_err(lopdf_error)?;
+        page_map.insert(*old_id, new_id);
+        new_page_ids.push(new_id);
+    }
+    let mut context = MergeCopyContext {
+        page_map,
+        remap: HashMap::new(),
+        skip_ids,
+        budget: MAX_MERGE_OBJECTS,
+    };
+    for (old_id, new_id) in source_pages.iter().zip(new_page_ids.iter()) {
+        let source_page = source.get_dictionary(*old_id).map_err(lopdf_error)?;
+        let mut page = merge_remap_dictionary(merged, source, source_page, &mut context, 0)?;
+        page.set("Parent", Object::Reference(root_id));
+        merged.objects.insert(*new_id, Object::Dictionary(page));
+        page_ids.push(*new_id);
+    }
+    update_root_kids(merged, root_id, &page_ids)
+}
+
+fn save_document_atomic(document: &mut LopdfDocument, path: &Path) -> Result<()> {
+    let temp = unique_sibling_path(path, "save");
+    if let Err(error) = document.save(&temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(CoreError::Io(error));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(CoreError::Io(error));
+    }
+    Ok(())
 }
 
 /// A rectangle annotation kind.
@@ -1512,27 +1672,40 @@ impl PdfEditSession {
 
     /// Writes the edited document atomically via a temporary sibling file.
     pub fn save(&mut self) -> Result<()> {
-        let temp = unique_sibling_path(&self.path, "save");
-        if let Err(error) = self.doc.save(&temp) {
-            let _ = fs::remove_file(&temp);
-            return Err(CoreError::Io(error));
+        save_document_atomic(&mut self.doc, &self.path)
+    }
+
+    fn merge_pdf_in_process(&mut self, other: &Path) -> Result<()> {
+        let mut other_doc = match LopdfDocument::load(other) {
+            Ok(document) => document,
+            Err(lopdf::Error::IO(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(other.display().to_string()));
+            }
+            Err(error) => return Err(lopdf_error(error)),
+        };
+        if other_doc.is_encrypted() || other_doc.trailer.has(b"Encrypt") {
+            return Err(parse_error("encrypted PDFs are not supported for merging"));
         }
-        if let Err(error) = fs::rename(&temp, &self.path) {
-            let _ = fs::remove_file(&temp);
-            return Err(CoreError::Io(error));
-        }
+        let source_catalog = other_doc
+            .trailer
+            .get(b"Root")
+            .ok()
+            .and_then(|object| object.as_reference().ok());
+        let (source_root, source_pages) = flatten_page_tree(&mut other_doc)?;
+        let mut merged = self.doc.clone();
+        merge_pages_in_process(
+            &mut merged,
+            &other_doc,
+            &source_pages,
+            source_root,
+            source_catalog,
+        )?;
+        save_document_atomic(&mut merged, &self.path)?;
+        self.doc = merged;
         Ok(())
     }
 
-    /// Merges another PDF after this document using Poppler's `pdfunite`,
-    /// then reloads the merged document.
-    pub fn merge_pdf(&mut self, other: &Path) -> Result<()> {
-        if !other.is_file() {
-            return Err(CoreError::NotFound(other.display().to_string()));
-        }
-        if !self.path.is_file() {
-            return Err(CoreError::NotFound(self.path.display().to_string()));
-        }
+    fn merge_pdf_with_pdfunite(&mut self, other: &Path) -> Result<()> {
         let temp = unique_sibling_path(&self.path, "merge");
         let output = match Command::new("pdfunite")
             .arg(&self.path)
@@ -1564,6 +1737,24 @@ impl PdfEditSession {
         }
         self.doc = merged;
         Ok(())
+    }
+
+    /// Merges another PDF after this document. Page object graphs are
+    /// deep-copied in-process with `lopdf`, preserving annotations, resources,
+    /// and app-created text stamp metadata. If `lopdf` cannot import the
+    /// source (for example an encrypted or unsupported file), Poppler's
+    /// `pdfunite` is used as a fallback.
+    pub fn merge_pdf(&mut self, other: &Path) -> Result<()> {
+        if !other.is_file() {
+            return Err(CoreError::NotFound(other.display().to_string()));
+        }
+        if !self.path.is_file() {
+            return Err(CoreError::NotFound(self.path.display().to_string()));
+        }
+        if self.merge_pdf_in_process(other).is_ok() {
+            return Ok(());
+        }
+        self.merge_pdf_with_pdfunite(other)
     }
 }
 

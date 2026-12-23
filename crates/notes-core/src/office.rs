@@ -19,8 +19,9 @@ use craft_wordmodel::{
     Block as WordBlock, Blocks as WordBlocks, CharProps as WordCharProps, Document as WordDocument,
     Paragraph as WordParagraph, Table as WordTable,
 };
-use gridcraft_core::{DateSystem, Value};
-use gridcraft_numfmt::{NumberFormat, format_value};
+use gridcraft_core::region::{DateOrder, Grouping};
+use gridcraft_core::{DateSystem, Region, Value};
+use gridcraft_numfmt::{NumberFormat, format_value_in};
 use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
@@ -45,6 +46,64 @@ const MAX_PPTX_TABLE_ROWS: usize = 2_000;
 const MAX_PPTX_TABLE_COLUMNS: usize = 100;
 const MAX_PPTX_SHAPES_PER_SLIDE: usize = 2_000;
 const MAX_PPTX_GROUP_DEPTH: usize = 16;
+const MAX_FORMULA_DISPLAY_CHARS: usize = 200;
+
+/// Turkish (Türkiye) regional conventions. GridCraft ships no Turkish region, so every field
+/// follows CLDR-style Turkish formatting: comma decimal, dot grouping, day-first dates, Turkish
+/// month/weekday names, `ÖÖ`/`ÖS`, and the lira symbol after the amount.
+pub static TR_TR: Region = Region {
+    tag: "tr-TR",
+    name: "Türkçe (Türkiye)",
+    lcid: 0x041f,
+    decimal: ',',
+    group: '.',
+    grouping: Grouping::Thousands,
+    date_order: DateOrder::Dmy,
+    date_sep: '.',
+    time_sep: ':',
+    short_date: "dd.mm.yyyy",
+    long_date: "d MMMM yyyy dddd",
+    short_time: "hh:mm",
+    long_time: "hh:mm:ss",
+    datetime: "dd.mm.yyyy hh:mm",
+    months: [
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
+        "Kasım", "Aralık",
+    ],
+    months_abbr: [
+        "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+    ],
+    months_genitive: None,
+    weekdays: [
+        "Pazar",
+        "Pazartesi",
+        "Salı",
+        "Çarşamba",
+        "Perşembe",
+        "Cuma",
+        "Cumartesi",
+    ],
+    weekdays_abbr: ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"],
+    am_pm: ["ÖÖ", "ÖS"],
+    currency: "₺",
+    currency_format: "#,##0.00 \"₺\"",
+    currency_format_int: "#,##0 \"₺\"",
+};
+
+/// Maps an application language code to the XLSX display region.
+///
+/// `tr` uses the custom [`TR_TR`] region, `de` uses GridCraft's `de-DE`, and everything else
+/// falls back to `en-US`. Matching is case-insensitive and ignores surrounding whitespace and a
+/// regional subtag (`tr-TR`).
+pub fn xlsx_region_for_language(code: &str) -> &'static Region {
+    let normalized = code.trim().to_ascii_lowercase();
+    let language = normalized.split(['-', '_']).next().unwrap_or("");
+    match language {
+        "tr" => &TR_TR,
+        "de" => gridcraft_core::region::lookup("de-DE"),
+        _ => &gridcraft_core::region::EN_US,
+    }
+}
 
 fn parse_error(message: impl AsRef<str>) -> CoreError {
     let text = message.as_ref();
@@ -1027,13 +1086,34 @@ fn xlsx_style_index(cell: &XmlNode) -> usize {
         .unwrap_or(0)
 }
 
+fn xlsx_formula_text(cell: &XmlNode) -> Option<String> {
+    let formula = cell.child("f")?;
+    let text = formula.text_content();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_FORMULA_DISPLAY_CHARS).collect();
+    Some(format!("={capped}"))
+}
+
 fn parse_xlsx_cell_text(
     cell: &XmlNode,
     shared_strings: &[String],
     styles: &mut XlsxStyles,
     date_system: DateSystem,
+    region: &Region,
 ) -> String {
     let cell_type = cell.attr("t").unwrap_or("");
+    let raw_value = cell
+        .child("v")
+        .map(XmlNode::text_content)
+        .unwrap_or_default();
+    if raw_value.trim().is_empty()
+        && let Some(formula) = xlsx_formula_text(cell)
+    {
+        return formula;
+    }
     match cell_type {
         "inlineStr" => {
             let mut text = String::new();
@@ -1042,23 +1122,18 @@ fn parse_xlsx_cell_text(
             }
             text
         }
-        "s" => {
-            let raw = cell
-                .child("v")
-                .map(XmlNode::text_content)
-                .unwrap_or_default();
-            raw.trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| shared_strings.get(index).cloned())
-                .unwrap_or_default()
-        }
+        "s" => raw_value
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| shared_strings.get(index).cloned())
+            .unwrap_or_default(),
         "b" => match cell.child("v").map(XmlNode::text_content) {
             Some(raw) => {
                 let trimmed = raw.trim();
                 let value = trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
                 let format = styles.format_for_style(xlsx_style_index(cell));
-                let formatted = format_value(&Value::Bool(value), &format, date_system);
+                let formatted = format_value_in(&Value::Bool(value), &format, date_system, region);
                 if formatted.text.is_empty() {
                     if value {
                         "TRUE".to_string()
@@ -1071,27 +1146,21 @@ fn parse_xlsx_cell_text(
             }
             None => String::new(),
         },
-        "str" | "e" | "d" => cell
-            .child("v")
-            .map(XmlNode::text_content)
-            .unwrap_or_default(),
+        "str" | "e" | "d" => raw_value,
         _ => {
-            let raw = cell
-                .child("v")
-                .map(XmlNode::text_content)
-                .unwrap_or_default();
-            let trimmed = raw.trim();
+            let trimmed = raw_value.trim();
             match trimmed.parse::<f64>() {
                 Ok(number) if number.is_finite() => {
                     let format = styles.format_for_style(xlsx_style_index(cell));
-                    let formatted = format_value(&Value::Number(number), &format, date_system);
+                    let formatted =
+                        format_value_in(&Value::Number(number), &format, date_system, region);
                     if formatted.text.is_empty() {
-                        raw
+                        raw_value
                     } else {
                         formatted.text
                     }
                 }
-                _ => raw,
+                _ => raw_value,
             }
         }
     }
@@ -1102,6 +1171,7 @@ fn parse_xlsx_rows(
     shared_strings: &[String],
     styles: &mut XlsxStyles,
     date_system: DateSystem,
+    region: &Region,
 ) -> Vec<Vec<Vec<Inline>>> {
     let Some(sheet_data) = worksheet.find_first("sheetData") else {
         return Vec::new();
@@ -1122,7 +1192,7 @@ fn parse_xlsx_rows(
             if column >= MAX_SHEET_COLUMNS {
                 continue;
             }
-            let value = parse_xlsx_cell_text(cell, shared_strings, styles, date_system);
+            let value = parse_xlsx_cell_text(cell, shared_strings, styles, date_system, region);
             if row.len() <= column {
                 row.resize(column + 1, Vec::new());
             }
@@ -1153,8 +1223,16 @@ fn parse_xlsx_rows(
 }
 
 /// Parses an XLSX workbook into the shared document IR (one heading + table
-/// per sheet, capped at 500 rows and 50 columns per sheet).
+/// per sheet, capped at 500 rows and 50 columns per sheet) using en-US
+/// regional number/date display conventions.
 pub fn parse_xlsx(bytes: &[u8]) -> Result<Document> {
+    parse_xlsx_with_region(bytes, &gridcraft_core::region::EN_US)
+}
+
+/// Parses an XLSX workbook into the shared document IR, formatting numbers, dates, times and
+/// currency with `region` (decimal/group separators, month and weekday names, AM/PM, and the
+/// region's system short date for built-in formats 14 and 22).
+pub fn parse_xlsx_with_region(bytes: &[u8], region: &Region) -> Result<Document> {
     let mut archive = OfficeArchive::new(bytes)?;
     let workbook_xml = archive
         .read_xml("xl/workbook.xml")?
@@ -1217,7 +1295,8 @@ pub fn parse_xlsx(bytes: &[u8]) -> Result<Document> {
         let worksheet = sheet_xml
             .find_first("worksheet")
             .ok_or_else(|| parse_error("XLSX worksheet part has no worksheet element"))?;
-        let mut rows = parse_xlsx_rows(worksheet, &shared_strings, &mut styles, date_system);
+        let mut rows =
+            parse_xlsx_rows(worksheet, &shared_strings, &mut styles, date_system, region);
         blocks.push(Block::Heading {
             level: 2,
             inlines: vec![Inline::Text(name)],

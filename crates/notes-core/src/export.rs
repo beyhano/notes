@@ -8,8 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
+use std::io::{Cursor, Write as _};
+use std::path::{Component, Path, PathBuf};
 
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dictionary};
+use png::Transformations;
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId};
 
@@ -38,6 +44,11 @@ const MAX_CODE_CHARS: usize = 200_000;
 const MAX_CODE_LINES: usize = 5_000;
 const MAX_NESTING_DEPTH: usize = 16;
 const MAX_TABLE_COLUMNS: usize = 12;
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+const MAX_IMAGES: usize = 256;
+const PAGE_NUMBER_SIZE: f32 = 9.5;
+const PAGE_NUMBER_BASELINE_FROM_BOTTOM: f32 = 30.0;
 
 const TEXT_COLOR: (f32, f32, f32) = (0.10, 0.10, 0.12);
 const HEADING_COLOR: (f32, f32, f32) = (0.05, 0.07, 0.11);
@@ -49,6 +60,25 @@ const TABLE_HEADER_BG: (f32, f32, f32) = (0.92, 0.93, 0.96);
 const TABLE_BORDER: (f32, f32, f32) = (0.68, 0.70, 0.74);
 const QUOTE_BAR: (f32, f32, f32) = (0.70, 0.74, 0.80);
 const RULE_COLOR: (f32, f32, f32) = (0.75, 0.76, 0.78);
+
+/// Options controlling PDF export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Directory used to resolve relative local image paths. When `None`,
+    /// images are rendered as placeholders.
+    pub base_dir: Option<PathBuf>,
+    /// Whether to draw a `page / total` footer on every page.
+    pub page_numbers: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            base_dir: None,
+            page_numbers: true,
+        }
+    }
+}
 
 fn parse_error(message: impl AsRef<str>) -> CoreError {
     let text = message.as_ref();
@@ -64,6 +94,375 @@ fn lopdf_error(error: lopdf::Error) -> CoreError {
         lopdf::Error::IO(error) => CoreError::Io(error),
         other => parse_error(format!("PDF error: {other}")),
     }
+}
+
+fn has_url_scheme(src: &str) -> bool {
+    if src.starts_with("//") {
+        return true;
+    }
+    let Some(colon) = src.find(':') else {
+        return false;
+    };
+    let slash = src.find(['/', '\\']).unwrap_or(usize::MAX);
+    if colon > slash {
+        return false;
+    }
+    let prefix = &src[..colon];
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn validate_relative_image_path(src: &str) -> Option<PathBuf> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    if has_url_scheme(trimmed) || trimmed.starts_with("//") || trimmed.contains('\\') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(relative)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageColorSpace {
+    Rgb,
+    Gray,
+    Cmyk,
+}
+
+impl ImageColorSpace {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Rgb => b"DeviceRGB",
+            Self::Gray => b"DeviceGray",
+            Self::Cmyk => b"DeviceCMYK",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageFilter {
+    Flate,
+    Dct,
+}
+
+impl ImageFilter {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Flate => b"FlateDecode",
+            Self::Dct => b"DCTDecode",
+        }
+    }
+}
+
+struct ExportImage {
+    width: u32,
+    height: u32,
+    color_space: ImageColorSpace,
+    filter: ImageFilter,
+    data: Vec<u8>,
+    invert_cmyk: bool,
+}
+
+fn compress_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+fn decode_png(bytes: &[u8]) -> Option<ExportImage> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = reader.info().size();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let pixel_count = usize::try_from(pixels).ok()?;
+    let buffer_size = reader.output_buffer_size()?;
+    let mut buffer = vec![0u8; buffer_size];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    if info.width != width || info.height != height || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let data = &buffer[..info.buffer_size()];
+    let mut rgb = Vec::with_capacity(pixel_count.checked_mul(3)?);
+    match info.color_type {
+        png::ColorType::Rgb => {
+            if data.len() < pixel_count.checked_mul(3)? {
+                return None;
+            }
+            rgb.extend_from_slice(&data[..pixel_count * 3]);
+        }
+        png::ColorType::Rgba => {
+            if data.len() < pixel_count.checked_mul(4)? {
+                return None;
+            }
+            for chunk in data.as_chunks::<4>().0 {
+                let alpha = u32::from(chunk[3]);
+                let blend = |channel: u8| -> u8 {
+                    let value = u32::from(channel) * alpha + 255 * (255 - alpha);
+                    ((value + 127) / 255) as u8
+                };
+                rgb.push(blend(chunk[0]));
+                rgb.push(blend(chunk[1]));
+                rgb.push(blend(chunk[2]));
+            }
+        }
+        png::ColorType::Grayscale => {
+            if data.len() < pixel_count {
+                return None;
+            }
+            for &value in &data[..pixel_count] {
+                rgb.extend_from_slice(&[value, value, value]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if data.len() < pixel_count.checked_mul(2)? {
+                return None;
+            }
+            for chunk in data.as_chunks::<2>().0 {
+                let alpha = u32::from(chunk[1]);
+                let value = ((u32::from(chunk[0]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                rgb.extend_from_slice(&[value, value, value]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    if rgb.len() != pixel_count.checked_mul(3)? {
+        return None;
+    }
+    let compressed = compress_zlib(&rgb)?;
+    Some(ExportImage {
+        width,
+        height,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Flate,
+        data: compressed,
+        invert_cmyk: false,
+    })
+}
+
+struct JpegInfo {
+    width: u32,
+    height: u32,
+    components: u8,
+}
+
+fn parse_jpeg_info(bytes: &[u8]) -> Option<JpegInfo> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let has_eoi = bytes.windows(2).rev().any(|pair| pair == [0xFF, 0xD9]);
+    if !has_eoi {
+        return None;
+    }
+    let mut index = 2usize;
+    let mut found_sof = None;
+    let mut found_sos = false;
+    while index + 1 < bytes.len() {
+        if bytes[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let marker = bytes[index];
+        index += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0xDA {
+            found_sos = true;
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if index + 2 > bytes.len() {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
+        if length < 2 || index + length > bytes.len() {
+            return None;
+        }
+        let segment = &bytes[index + 2..index + length];
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if segment.len() < 6 {
+                return None;
+            }
+            let precision = segment[0];
+            let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
+            let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
+            let components = segment[5];
+            if precision != 8 || width == 0 || height == 0 || !matches!(components, 1 | 3 | 4) {
+                return None;
+            }
+            found_sof = Some(JpegInfo {
+                width,
+                height,
+                components,
+            });
+        }
+        index += length;
+    }
+    let info = found_sof?;
+    if !found_sos {
+        return None;
+    }
+    let pixels = u64::from(info.width).checked_mul(u64::from(info.height))?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    Some(info)
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Option<ExportImage> {
+    let info = parse_jpeg_info(bytes)?;
+    let color_space = match info.components {
+        1 => ImageColorSpace::Gray,
+        3 => ImageColorSpace::Rgb,
+        4 => ImageColorSpace::Cmyk,
+        _ => return None,
+    };
+    Some(ExportImage {
+        width: info.width,
+        height: info.height,
+        color_space,
+        filter: ImageFilter::Dct,
+        data: bytes.to_vec(),
+        invert_cmyk: info.components == 4,
+    })
+}
+
+fn load_image(base_dir: &Path, relative: &Path, canonical: &Path) -> Option<ExportImage> {
+    let base_canonical = fs::canonicalize(base_dir).ok()?;
+    if !canonical.starts_with(&base_canonical) {
+        return None;
+    }
+    let metadata = fs::metadata(canonical).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(canonical).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let extension = relative
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => decode_png(&bytes),
+        "jpg" | "jpeg" => decode_jpeg(&bytes),
+        _ => None,
+    }
+}
+
+struct ImageRegistry {
+    base_dir: Option<PathBuf>,
+    cache: BTreeMap<String, Option<usize>>,
+    images: Vec<ExportImage>,
+}
+
+impl ImageRegistry {
+    fn new(base_dir: Option<PathBuf>) -> Self {
+        Self {
+            base_dir,
+            cache: BTreeMap::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, src: &str) -> Option<usize> {
+        let base_dir = self.base_dir.as_ref()?.clone();
+        let relative = validate_relative_image_path(src)?;
+        let joined = base_dir.join(&relative);
+        let Ok(canonical) = fs::canonicalize(&joined) else {
+            self.cache
+                .insert(joined.to_string_lossy().into_owned(), None);
+            return None;
+        };
+        let key = canonical.to_string_lossy().into_owned();
+        if let Some(cached) = self.cache.get(&key) {
+            return *cached;
+        }
+        if self.images.len() >= MAX_IMAGES {
+            self.cache.insert(key, None);
+            return None;
+        }
+        let result = match load_image(&base_dir, &relative, &canonical) {
+            Some(image) => {
+                let id = self.images.len();
+                self.images.push(image);
+                Some(id)
+            }
+            None => None,
+        };
+        self.cache.insert(key, result);
+        result
+    }
+
+    fn dimensions(&self, id: usize) -> Option<(u32, u32)> {
+        self.images.get(id).map(|image| (image.width, image.height))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LinkAnnotation {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    url: String,
+}
+
+fn is_allowed_link(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(rest) = lower.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("mailto:") {
+        rest
+    } else {
+        return false;
+    };
+    !rest.trim().is_empty()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +557,7 @@ struct StyledSpan {
     size: f32,
     color: (f32, f32, f32),
     strike: bool,
+    url: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -249,6 +649,7 @@ fn push_text_pieces(
     style: &InlineStyle,
     base_size: f32,
     base_color: (f32, f32, f32),
+    link_url: Option<&str>,
     pieces: &mut Vec<Piece>,
     remaining: &mut usize,
 ) {
@@ -259,6 +660,11 @@ fn push_text_pieces(
         base_size
     };
     let color = if style.link { LINK_COLOR } else { base_color };
+    let url = if style.link {
+        link_url.map(|value| value.trim().to_string())
+    } else {
+        None
+    };
     let mut chunk = String::new();
     let mut chunk_space = false;
     let mut started = false;
@@ -279,6 +685,7 @@ fn push_text_pieces(
                         size,
                         color,
                         strike: style.strike,
+                        url: url.clone(),
                     },
                     true,
                 ));
@@ -291,6 +698,7 @@ fn push_text_pieces(
                     size,
                     color,
                     strike: style.strike,
+                    url: url.clone(),
                 },
                 false,
             ));
@@ -329,6 +737,7 @@ fn collect_pieces(
     style: InlineStyle,
     base_size: f32,
     base_color: (f32, f32, f32),
+    link_url: Option<&str>,
     pieces: &mut Vec<Piece>,
     remaining: &mut usize,
 ) {
@@ -337,33 +746,49 @@ fn collect_pieces(
             break;
         }
         match inline {
-            Inline::Text(text) => {
-                push_text_pieces(text, &style, base_size, base_color, pieces, remaining)
-            }
+            Inline::Text(text) => push_text_pieces(
+                text, &style, base_size, base_color, link_url, pieces, remaining,
+            ),
             Inline::Bold(children) => {
                 let mut nested = style;
                 nested.bold = true;
-                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+                collect_pieces(
+                    children, nested, base_size, base_color, link_url, pieces, remaining,
+                );
             }
             Inline::Italic(children) => {
                 let mut nested = style;
                 nested.italic = true;
-                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+                collect_pieces(
+                    children, nested, base_size, base_color, link_url, pieces, remaining,
+                );
             }
             Inline::Strikethrough(children) => {
                 let mut nested = style;
                 nested.strike = true;
-                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+                collect_pieces(
+                    children, nested, base_size, base_color, link_url, pieces, remaining,
+                );
             }
             Inline::Code(text) => {
                 let mut nested = style;
                 nested.code = true;
-                push_text_pieces(text, &nested, base_size, base_color, pieces, remaining);
+                push_text_pieces(
+                    text, &nested, base_size, base_color, link_url, pieces, remaining,
+                );
             }
-            Inline::Link { text, .. } => {
+            Inline::Link { text, url } => {
                 let mut nested = style;
                 nested.link = true;
-                collect_pieces(text, nested, base_size, base_color, pieces, remaining);
+                collect_pieces(
+                    text,
+                    nested,
+                    base_size,
+                    base_color,
+                    Some(url.as_str()),
+                    pieces,
+                    remaining,
+                );
             }
             Inline::Image { alt, .. } => {
                 let placeholder = if alt.trim().is_empty() {
@@ -378,6 +803,7 @@ fn collect_pieces(
                     &nested,
                     base_size,
                     MUTED_COLOR,
+                    None,
                     pieces,
                     remaining,
                 );
@@ -407,6 +833,7 @@ fn pieces_to_tokens(pieces: Vec<Piece>) -> Vec<Token> {
                         && last.size == span.size
                         && last.color == span.color
                         && last.strike == span.strike
+                        && last.url == span.url
                     {
                         last.text.push_str(&span.text);
                     } else {
@@ -432,6 +859,7 @@ fn merge_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
             && last.size == span.size
             && last.color == span.color
             && last.strike == span.strike
+            && last.url == span.url
         {
             last.text.push_str(&span.text);
         } else {
@@ -447,6 +875,7 @@ fn append_char_to_line(line: &mut Vec<StyledSpan>, template: &StyledSpan, ch: ch
         && last.size == template.size
         && last.color == template.color
         && last.strike == template.strike
+        && last.url == template.url
     {
         last.text.push(ch);
     } else {
@@ -456,6 +885,7 @@ fn append_char_to_line(line: &mut Vec<StyledSpan>, template: &StyledSpan, ch: ch
             size: template.size,
             color: template.color,
             strike: template.strike,
+            url: template.url.clone(),
         });
     }
 }
@@ -504,6 +934,7 @@ fn layout_inline_lines(
         style,
         base_size,
         base_color,
+        None,
         &mut pieces,
         remaining,
     );
@@ -572,6 +1003,40 @@ fn layout_inline_lines(
     lines
 }
 
+enum InlineSegment<'a> {
+    Text(&'a [Inline]),
+    Image { alt: &'a str, src: &'a str },
+}
+
+fn split_inline_segments(inlines: &[Inline]) -> Vec<InlineSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for (index, inline) in inlines.iter().enumerate() {
+        if let Inline::Image { alt, src } = inline {
+            if start < index {
+                segments.push(InlineSegment::Text(&inlines[start..index]));
+            }
+            segments.push(InlineSegment::Image {
+                alt: alt.as_str(),
+                src: src.as_str(),
+            });
+            start = index + 1;
+        }
+    }
+    if start < inlines.len() {
+        segments.push(InlineSegment::Text(&inlines[start..]));
+    }
+    segments
+}
+
+fn image_placeholder(alt: &str) -> String {
+    if alt.trim().is_empty() {
+        "[Image]".to_string()
+    } else {
+        format!("[Image: {}]", alt.trim())
+    }
+}
+
 enum Op {
     Text {
         x: f32,
@@ -598,11 +1063,20 @@ enum Op {
         color: (f32, f32, f32),
         width: f32,
     },
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        image: usize,
+    },
 }
 
 struct LayoutBuilder<'a> {
     fonts: &'a ExportFonts,
     pages: Vec<Vec<Op>>,
+    links: Vec<Vec<LinkAnnotation>>,
+    images: ImageRegistry,
     y: f32,
     block_budget: usize,
     page_limit_hit: bool,
@@ -610,10 +1084,12 @@ struct LayoutBuilder<'a> {
 }
 
 impl<'a> LayoutBuilder<'a> {
-    fn new(fonts: &'a ExportFonts) -> Self {
+    fn new(fonts: &'a ExportFonts, base_dir: Option<PathBuf>) -> Self {
         Self {
             fonts,
             pages: vec![Vec::new()],
+            links: vec![Vec::new()],
+            images: ImageRegistry::new(base_dir),
             y: MARGIN,
             block_budget: MAX_BLOCKS,
             page_limit_hit: false,
@@ -627,6 +1103,7 @@ impl<'a> LayoutBuilder<'a> {
             return;
         }
         self.pages.push(Vec::new());
+        self.links.push(Vec::new());
         self.y = MARGIN;
     }
 
@@ -656,7 +1133,14 @@ impl<'a> LayoutBuilder<'a> {
         }
     }
 
-    fn emit_span_at(&mut self, span: &StyledSpan, x: f32, baseline: f32) -> f32 {
+    fn emit_span_at(
+        &mut self,
+        span: &StyledSpan,
+        x: f32,
+        baseline: f32,
+        line_top: f32,
+        line_bottom: f32,
+    ) -> f32 {
         if span.text.is_empty() {
             return 0.0;
         }
@@ -672,13 +1156,33 @@ impl<'a> LayoutBuilder<'a> {
                 strike: span.strike,
             });
         }
+        if width > 0.0
+            && let Some(url) = &span.url
+            && is_allowed_link(url)
+            && let Some(page_links) = self.links.last_mut()
+        {
+            page_links.push(LinkAnnotation {
+                x1: x,
+                y1: line_top,
+                x2: x + width,
+                y2: line_bottom,
+                url: url.clone(),
+            });
+        }
         width
     }
 
-    fn emit_spans_at(&mut self, spans: &[StyledSpan], x: f32, baseline: f32) -> f32 {
+    fn emit_spans_at(
+        &mut self,
+        spans: &[StyledSpan],
+        x: f32,
+        baseline: f32,
+        line_top: f32,
+        line_bottom: f32,
+    ) -> f32 {
         let mut cursor = x;
         for span in spans {
-            cursor += self.emit_span_at(span, cursor, baseline);
+            cursor += self.emit_span_at(span, cursor, baseline, line_top, line_bottom);
         }
         cursor - x
     }
@@ -686,10 +1190,10 @@ impl<'a> LayoutBuilder<'a> {
     fn emit_line(&mut self, spans: &[StyledSpan], x: f32, line_height: f32) -> f32 {
         self.draw_quote_bars(self.y, line_height);
         let baseline = self.y + line_height * 0.80;
-        self.emit_spans_at(spans, x, baseline)
+        self.emit_spans_at(spans, x, baseline, self.y, self.y + line_height)
     }
 
-    fn layout_paragraph(
+    fn layout_paragraph_run(
         &mut self,
         inlines: &[Inline],
         indent: f32,
@@ -725,6 +1229,40 @@ impl<'a> LayoutBuilder<'a> {
         }
     }
 
+    fn layout_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        indent: f32,
+        base_size: f32,
+        line_height: f32,
+        base_color: (f32, f32, f32),
+        bold: bool,
+    ) {
+        for segment in split_inline_segments(inlines) {
+            if self.page_limit_hit {
+                break;
+            }
+            match segment {
+                InlineSegment::Text(run) => {
+                    self.layout_paragraph_run(run, indent, base_size, line_height, base_color, bold)
+                }
+                InlineSegment::Image { alt, src } => {
+                    if !self.layout_block_image(src, indent) {
+                        let placeholder = [Inline::Text(image_placeholder(alt))];
+                        self.layout_paragraph_run(
+                            &placeholder,
+                            indent,
+                            10.0,
+                            14.0,
+                            MUTED_COLOR,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn layout_heading(&mut self, level: u8, inlines: &[Inline], indent: f32) {
         let level = level.clamp(1, 6);
         let sizes = [22.0f32, 18.0, 15.0, 13.0, 12.0, 11.0];
@@ -738,37 +1276,85 @@ impl<'a> LayoutBuilder<'a> {
         };
         let spacing_after = 5.0;
         let max_width = (CONTENT_WIDTH - indent).max(20.0);
-        let mut remaining = MAX_TEXT_CHARS;
-        let lines = layout_inline_lines(
-            inlines,
-            size,
-            true,
-            max_width,
-            HEADING_COLOR,
-            self.fonts,
-            &mut remaining,
-        );
-        if lines.is_empty() {
-            return;
-        }
-        if self.y > MARGIN + 0.01 {
-            self.ensure_space(spacing_before + line_height);
-            self.y += spacing_before;
-        } else {
-            self.ensure_space(line_height);
-        }
-        for line in &lines {
+        let mut started = false;
+        for segment in split_inline_segments(inlines) {
             if self.page_limit_hit {
                 break;
             }
-            self.ensure_space(line_height);
-            if self.page_limit_hit {
-                break;
+            match segment {
+                InlineSegment::Text(run) => {
+                    let mut remaining = MAX_TEXT_CHARS;
+                    let lines = layout_inline_lines(
+                        run,
+                        size,
+                        true,
+                        max_width,
+                        HEADING_COLOR,
+                        self.fonts,
+                        &mut remaining,
+                    );
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    if !started {
+                        started = true;
+                        if self.y > MARGIN + 0.01 {
+                            self.ensure_space(spacing_before + line_height);
+                            self.y += spacing_before;
+                        } else {
+                            self.ensure_space(line_height);
+                        }
+                    }
+                    for line in &lines {
+                        if self.page_limit_hit {
+                            break;
+                        }
+                        self.ensure_space(line_height);
+                        if self.page_limit_hit {
+                            break;
+                        }
+                        self.emit_line(line, MARGIN + indent, line_height);
+                        self.y += line_height;
+                    }
+                }
+                InlineSegment::Image { alt, src } => {
+                    if !started {
+                        started = true;
+                        if self.y > MARGIN + 0.01 {
+                            self.ensure_space(spacing_before);
+                            self.y += spacing_before;
+                        }
+                    }
+                    if !self.layout_block_image(src, indent) {
+                        let placeholder = [Inline::Text(image_placeholder(alt))];
+                        let mut remaining = MAX_TEXT_CHARS;
+                        let lines = layout_inline_lines(
+                            &placeholder,
+                            size,
+                            true,
+                            max_width,
+                            MUTED_COLOR,
+                            self.fonts,
+                            &mut remaining,
+                        );
+                        for line in &lines {
+                            if self.page_limit_hit {
+                                break;
+                            }
+                            self.ensure_space(line_height);
+                            if self.page_limit_hit {
+                                break;
+                            }
+                            self.emit_line(line, MARGIN + indent, line_height);
+                            self.y += line_height;
+                        }
+                    }
+                }
             }
-            self.emit_line(line, MARGIN + indent, line_height);
-            self.y += line_height;
         }
-        self.y += spacing_after;
+        if started {
+            self.y += spacing_after;
+        }
     }
 
     fn layout_code_block(&mut self, lang: Option<&str>, code: &str, indent: f32) {
@@ -835,8 +1421,15 @@ impl<'a> LayoutBuilder<'a> {
                     size,
                     color: CODE_COLOR,
                     strike: false,
+                    url: None,
                 };
-                self.emit_span_at(&span, MARGIN + indent + pad, baseline);
+                self.emit_span_at(
+                    &span,
+                    MARGIN + indent + pad,
+                    baseline,
+                    self.y,
+                    self.y + line_height,
+                );
             }
             self.y += line_height;
         }
@@ -901,10 +1494,23 @@ impl<'a> LayoutBuilder<'a> {
                                 size: base_size,
                                 color: TEXT_COLOR,
                                 strike: false,
+                                url: None,
                             };
-                            self.emit_span_at(&marker_span, MARGIN + indent, baseline);
+                            self.emit_span_at(
+                                &marker_span,
+                                MARGIN + indent,
+                                baseline,
+                                self.y,
+                                self.y + line_height,
+                            );
                         }
-                        self.emit_spans_at(line, MARGIN + content_indent, baseline);
+                        self.emit_spans_at(
+                            line,
+                            MARGIN + content_indent,
+                            baseline,
+                            self.y,
+                            self.y + line_height,
+                        );
                         self.y += line_height;
                     }
                     if item.len() > 1 {
@@ -924,8 +1530,15 @@ impl<'a> LayoutBuilder<'a> {
                         size: base_size,
                         color: TEXT_COLOR,
                         strike: false,
+                        url: None,
                     };
-                    self.emit_span_at(&marker_span, MARGIN + indent, baseline);
+                    self.emit_span_at(
+                        &marker_span,
+                        MARGIN + indent,
+                        baseline,
+                        self.y,
+                        self.y + line_height,
+                    );
                     self.y += line_height;
                 }
                 self.layout_blocks(item, content_indent, depth + 1);
@@ -1106,9 +1719,16 @@ impl<'a> LayoutBuilder<'a> {
                 if let Some(cell) = cell_lines.get(column) {
                     for line_offset in 0..segment_lines {
                         if let Some(spans) = cell.get(start + line_offset) {
-                            let baseline = row_y + pad_v + (line_offset as f32 + 1.0) * line_height
-                                - line_height * 0.20;
-                            self.emit_spans_at(spans, x_cursor + pad_h, baseline);
+                            let line_top = row_y + pad_v + line_offset as f32 * line_height;
+                            let line_bottom = line_top + line_height;
+                            let baseline = line_bottom - line_height * 0.20;
+                            self.emit_spans_at(
+                                spans,
+                                x_cursor + pad_h,
+                                baseline,
+                                line_top,
+                                line_bottom,
+                            );
                         }
                     }
                 }
@@ -1178,14 +1798,58 @@ impl<'a> LayoutBuilder<'a> {
         self.y += 6.0;
     }
 
-    fn layout_image(&mut self, alt: &str, indent: f32) {
-        let label = if alt.trim().is_empty() {
-            "[Image]".to_string()
-        } else {
-            format!("[Image: {}]", alt.trim())
+    fn layout_block_image(&mut self, src: &str, indent: f32) -> bool {
+        if self.page_limit_hit {
+            return true;
+        }
+        let Some(image_id) = self.images.resolve(src) else {
+            return false;
         };
-        let inlines = vec![Inline::Text(label)];
-        self.layout_paragraph(&inlines, indent, 10.0, 14.0, MUTED_COLOR, false);
+        let Some((pixel_width, pixel_height)) = self.images.dimensions(image_id) else {
+            return false;
+        };
+        if pixel_width == 0 || pixel_height == 0 {
+            return false;
+        }
+        let available_width = (CONTENT_WIDTH - indent).max(20.0);
+        let max_height = (CONTENT_BOTTOM - MARGIN).max(20.0);
+        let mut width = available_width;
+        let mut height = width * (pixel_height as f32 / pixel_width as f32);
+        if height > max_height {
+            height = max_height;
+            width = height * (pixel_width as f32 / pixel_height as f32);
+        }
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        if self.y + height > CONTENT_BOTTOM && self.y > MARGIN + 0.01 {
+            self.new_page();
+            if self.page_limit_hit {
+                return true;
+            }
+        }
+        let x = MARGIN + indent + (available_width - width).max(0.0) / 2.0;
+        let y = self.y;
+        self.draw_quote_bars(y, height);
+        if let Some(page) = self.pages.last_mut() {
+            page.push(Op::Image {
+                x,
+                y,
+                w: width,
+                h: height,
+                image: image_id,
+            });
+        }
+        self.y += height;
+        true
+    }
+
+    fn layout_image(&mut self, src: &str, alt: &str, indent: f32) {
+        if !self.layout_block_image(src, indent) {
+            let label = image_placeholder(alt);
+            let inlines = [Inline::Text(label)];
+            self.layout_paragraph_run(&inlines, indent, 10.0, 14.0, MUTED_COLOR, false);
+        }
     }
 
     fn layout_thematic_break(&mut self, indent: f32) {
@@ -1249,8 +1913,8 @@ impl<'a> LayoutBuilder<'a> {
                 Block::Table { headers, rows } => {
                     self.layout_table(headers, rows, indent);
                 }
-                Block::Image { alt, .. } => {
-                    self.layout_image(alt, indent);
+                Block::Image { alt, src } => {
+                    self.layout_image(src, alt, indent);
                     self.y += 4.0;
                 }
                 Block::ThematicBreak => {
@@ -1269,7 +1933,7 @@ struct EmbeddedFaceInfo {
 
 struct PdfFonts {
     infos: BTreeMap<FaceKind, EmbeddedFaceInfo>,
-    resources_id: ObjectId,
+    font_dict: Dictionary,
 }
 
 fn collect_used_glyphs(
@@ -1375,22 +2039,104 @@ fn build_pdf_fonts(
             },
         );
     }
-    let mut resources = Dictionary::new();
-    resources.set("Font", Object::Dictionary(font_dict));
-    resources.set(
-        "ProcSet",
-        Object::Array(vec![
-            Object::Name(b"PDF".to_vec()),
-            Object::Name(b"Text".to_vec()),
-        ]),
-    );
-    let resources_id = doc
-        .try_add_object(Object::Dictionary(resources))
-        .map_err(lopdf_error)?;
-    Ok(PdfFonts {
-        infos,
-        resources_id,
-    })
+    Ok(PdfFonts { infos, font_dict })
+}
+
+struct EmbeddedImage {
+    resource_name: String,
+    object_id: ObjectId,
+}
+
+fn build_pdf_images(doc: &mut LopdfDocument, images: &[ExportImage]) -> Result<Vec<EmbeddedImage>> {
+    let mut embedded = Vec::with_capacity(images.len());
+    for (index, image) in images.iter().enumerate() {
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        dict.set("Width", Object::Integer(i64::from(image.width)));
+        dict.set("Height", Object::Integer(i64::from(image.height)));
+        dict.set(
+            "ColorSpace",
+            Object::Name(image.color_space.name().to_vec()),
+        );
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("Filter", Object::Name(image.filter.name().to_vec()));
+        if image.invert_cmyk {
+            dict.set(
+                "Decode",
+                Object::Array(vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(0),
+                ]),
+            );
+        }
+        let stream = Stream::new(dict, image.data.clone()).with_compression(false);
+        let object_id = doc
+            .try_add_object(Object::Stream(stream))
+            .map_err(lopdf_error)?;
+        embedded.push(EmbeddedImage {
+            resource_name: format!("Im{}", index + 1),
+            object_id,
+        });
+    }
+    Ok(embedded)
+}
+
+fn build_link_annotations(
+    pdf: &mut LopdfDocument,
+    links: &[LinkAnnotation],
+) -> Result<Vec<ObjectId>> {
+    let mut ids = Vec::new();
+    for link in links {
+        if !is_allowed_link(&link.url) {
+            continue;
+        }
+        let x1 = link.x1.min(link.x2).clamp(0.0, PAGE_WIDTH);
+        let x2 = link.x1.max(link.x2).clamp(0.0, PAGE_WIDTH);
+        let y_top = link.y1.min(link.y2).clamp(0.0, PAGE_HEIGHT);
+        let y_bottom = link.y1.max(link.y2).clamp(0.0, PAGE_HEIGHT);
+        if x2 <= x1 || y_bottom <= y_top {
+            continue;
+        }
+        let pdf_y1 = PAGE_HEIGHT - y_bottom;
+        let pdf_y2 = PAGE_HEIGHT - y_top;
+        let mut action = Dictionary::new();
+        action.set("Type", Object::Name(b"Action".to_vec()));
+        action.set("S", Object::Name(b"URI".to_vec()));
+        action.set("URI", Object::string_literal(link.url.as_bytes().to_vec()));
+        let mut annot = Dictionary::new();
+        annot.set("Type", Object::Name(b"Annot".to_vec()));
+        annot.set("Subtype", Object::Name(b"Link".to_vec()));
+        annot.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Real(f64::from(x1)),
+                Object::Real(f64::from(pdf_y1)),
+                Object::Real(f64::from(x2)),
+                Object::Real(f64::from(pdf_y2)),
+            ]),
+        );
+        annot.set(
+            "Border",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+        );
+        annot.set("A", Object::Dictionary(action));
+        let id = pdf
+            .try_add_object(Object::Dictionary(annot))
+            .map_err(lopdf_error)?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 fn build_descriptor(
@@ -1490,7 +2236,12 @@ fn write_color(out: &mut String, color: (f32, f32, f32)) {
     );
 }
 
-fn build_page_content(ops: &[Op], pdf_fonts: &PdfFonts, fonts: &ExportFonts) -> Result<Vec<u8>> {
+fn build_page_content(
+    ops: &[Op],
+    pdf_fonts: &PdfFonts,
+    pdf_images: &[EmbeddedImage],
+    fonts: &ExportFonts,
+) -> Result<Vec<u8>> {
     let mut out = String::new();
     for op in ops {
         match op {
@@ -1604,6 +2355,20 @@ fn build_page_content(ops: &[Op], pdf_fonts: &PdfFonts, fonts: &ExportFonts) -> 
                     format_pdf_number(PAGE_HEIGHT - *y2)
                 );
             }
+            Op::Image { x, y, w, h, image } => {
+                if let Some(embedded) = pdf_images.get(*image) {
+                    let pdf_y = PAGE_HEIGHT - (*y + *h);
+                    let _ = writeln!(
+                        out,
+                        "q {} 0 0 {} {} {} cm /{} Do Q",
+                        format_pdf_number(*w),
+                        format_pdf_number(*h),
+                        format_pdf_number(*x),
+                        format_pdf_number(pdf_y),
+                        embedded.resource_name
+                    );
+                }
+            }
         }
     }
     Ok(out.into_bytes())
@@ -1611,22 +2376,92 @@ fn build_page_content(ops: &[Op], pdf_fonts: &PdfFonts, fonts: &ExportFonts) -> 
 
 /// Exports a shared-IR document to a multi-page A4 PDF with embedded,
 /// subsetted Noto Sans fonts. `title`, when present, is written to the PDF
-/// Info dictionary.
+/// Info dictionary. Uses default [`ExportOptions`] (no image base directory,
+/// page numbers enabled).
 pub fn document_to_pdf(doc: &Document, title: Option<&str>) -> Result<Vec<u8>> {
+    document_to_pdf_with_options(doc, title, &ExportOptions::default())
+}
+
+/// Exports a shared-IR document to a multi-page A4 PDF with embedded,
+/// subsetted Noto Sans fonts, optional local images, clickable link
+/// annotations, and page numbers.
+pub fn document_to_pdf_with_options(
+    doc: &Document,
+    title: Option<&str>,
+    options: &ExportOptions,
+) -> Result<Vec<u8>> {
     let fonts = ExportFonts::new()?;
-    let mut builder = LayoutBuilder::new(&fonts);
+    let mut builder = LayoutBuilder::new(&fonts, options.base_dir.clone());
     builder.layout_blocks(&doc.blocks, 0.0, 0);
-    let pages = builder.pages;
+    let LayoutBuilder {
+        mut pages,
+        links,
+        images,
+        ..
+    } = builder;
+    let images = images.images;
+    if options.page_numbers && !pages.is_empty() {
+        let total = pages.len();
+        let baseline = PAGE_HEIGHT - PAGE_NUMBER_BASELINE_FROM_BOTTOM;
+        for (index, page) in pages.iter_mut().enumerate() {
+            let label = format!("{}  /  {}", index + 1, total);
+            let width = fonts.text_width(FaceKind::Regular, PAGE_NUMBER_SIZE, &label);
+            let x = PAGE_WIDTH - MARGIN - width;
+            page.push(Op::Text {
+                x,
+                baseline,
+                text: label,
+                face: FaceKind::Regular,
+                size: PAGE_NUMBER_SIZE,
+                color: MUTED_COLOR,
+                strike: false,
+            });
+        }
+    }
     let used = collect_used_glyphs(&pages, &fonts);
 
     let mut pdf = LopdfDocument::with_version("1.4");
     let pdf_fonts = build_pdf_fonts(&mut pdf, &fonts, &used)?;
+    let pdf_images = build_pdf_images(&mut pdf, &images)?;
     let pages_id = pdf.new_object_id();
     let mut page_ids = Vec::with_capacity(pages.len());
-    for ops in &pages {
-        let content = build_page_content(ops, &pdf_fonts, &fonts)?;
+    for (page_index, ops) in pages.iter().enumerate() {
+        let content = build_page_content(ops, &pdf_fonts, &pdf_images, &fonts)?;
         let content_id = pdf
             .try_add_object(Object::Stream(Stream::new(Dictionary::new(), content)))
+            .map_err(lopdf_error)?;
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(pdf_fonts.font_dict.clone()));
+        resources.set(
+            "ProcSet",
+            Object::Array(vec![
+                Object::Name(b"PDF".to_vec()),
+                Object::Name(b"Text".to_vec()),
+                Object::Name(b"ImageB".to_vec()),
+                Object::Name(b"ImageC".to_vec()),
+                Object::Name(b"ImageI".to_vec()),
+            ]),
+        );
+        let mut used_images = std::collections::BTreeSet::new();
+        for op in ops {
+            if let Op::Image { image, .. } = op {
+                used_images.insert(*image);
+            }
+        }
+        if !used_images.is_empty() {
+            let mut xobjects = Dictionary::new();
+            for image in used_images {
+                if let Some(embedded) = pdf_images.get(image) {
+                    xobjects.set(
+                        embedded.resource_name.as_str(),
+                        Object::Reference(embedded.object_id),
+                    );
+                }
+            }
+            resources.set("XObject", Object::Dictionary(xobjects));
+        }
+        let resources_id = pdf
+            .try_add_object(Object::Dictionary(resources))
             .map_err(lopdf_error)?;
         let mut page = Dictionary::new();
         page.set("Type", Object::Name(b"Page".to_vec()));
@@ -1640,8 +2475,17 @@ pub fn document_to_pdf(doc: &Document, title: Option<&str>) -> Result<Vec<u8>> {
                 Object::Real(f64::from(PAGE_HEIGHT)),
             ]),
         );
-        page.set("Resources", Object::Reference(pdf_fonts.resources_id));
+        page.set("Resources", Object::Reference(resources_id));
         page.set("Contents", Object::Reference(content_id));
+        if let Some(page_links) = links.get(page_index) {
+            let annot_ids = build_link_annotations(&mut pdf, page_links)?;
+            if !annot_ids.is_empty() {
+                page.set(
+                    "Annots",
+                    Object::Array(annot_ids.iter().map(|id| Object::Reference(*id)).collect()),
+                );
+            }
+        }
         let page_id = pdf
             .try_add_object(Object::Dictionary(page))
             .map_err(lopdf_error)?;

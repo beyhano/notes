@@ -20,7 +20,8 @@ pub enum CoreError {
     InvalidPath(String),
     /// A target already exists when a new entry was requested.
     AlreadyExists(String),
-    /// A required external PDF tool is not available.
+    /// A required external PDF tool (for example a fallback renderer or
+    /// `pdfunite`) is not available.
     PdfToolMissing(String),
     /// A page number is outside the document's valid page range.
     InvalidPage(usize),

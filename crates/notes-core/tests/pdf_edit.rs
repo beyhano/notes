@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lopdf::{Dictionary, Document as LopdfDocument, Object, Stream, dictionary};
-use notes_core::{CoreError, PdfEditSession, RectKind};
+use notes_core::{
+    Block, CoreError, Document, ExportOptions, Inline, PdfEditSession, RectKind,
+    document_to_pdf_with_options,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -544,7 +547,7 @@ fn open_rejects_missing_and_garbage_files() {
 }
 
 #[test]
-fn merge_pdf_concatenates_pages_or_reports_missing_tool() {
+fn merge_pdf_concatenates_pages_in_process() {
     let dir = TempDir::new("merge");
     let first = dir.file("first.pdf");
     let second = dir.file("second.pdf");
@@ -559,21 +562,16 @@ fn merge_pdf_concatenates_pages_or_reports_missing_tool() {
         false,
     );
     let mut session = PdfEditSession::open(&first).unwrap();
-    match session.merge_pdf(&second) {
-        Ok(()) => {
-            assert_eq!(session.page_count(), 4);
-            let doc = LopdfDocument::load(&first).unwrap();
-            assert_eq!(doc.get_pages().len(), 4);
-            assert!(page_content(&doc, 1).contains("A1"));
-            assert!(page_content(&doc, 2).contains("A2"));
-            assert!(page_content(&doc, 3).contains("B1"));
-            assert!(page_content(&doc, 4).contains("B2"));
-        }
-        Err(CoreError::PdfToolMissing(tool)) => {
-            assert_eq!(tool, "pdfunite");
-        }
-        Err(error) => panic!("unexpected merge error: {error}"),
-    }
+    session
+        .merge_pdf(&second)
+        .expect("in-process merge should succeed");
+    assert_eq!(session.page_count(), 4);
+    let doc = LopdfDocument::load(&first).unwrap();
+    assert_eq!(doc.get_pages().len(), 4);
+    assert!(page_content(&doc, 1).contains("A1"));
+    assert!(page_content(&doc, 2).contains("A2"));
+    assert!(page_content(&doc, 3).contains("B1"));
+    assert!(page_content(&doc, 4).contains("B2"));
     assert!(matches!(
         session.merge_pdf(&dir.file("missing.pdf")),
         Err(CoreError::NotFound(_))
@@ -1109,4 +1107,212 @@ fn text_stamp_metadata_missing_malformed_and_unknown_ids() {
             .iter()
             .any(|stamp| stamp.text == "New" && stamp.id == 8)
     );
+}
+
+#[test]
+fn merge_pdf_preserves_text_stamps_and_supports_editing_merged_pages() {
+    let dir = TempDir::new("merge-stamps");
+    let first = dir.file("a.pdf");
+    let second = dir.file("b.pdf");
+    build_pdf(&first, &[page("A1", 200.0, 400.0)], false);
+    build_pdf(&second, &[page("B1", 300.0, 500.0)], false);
+    {
+        let mut session = PdfEditSession::open(&first).unwrap();
+        session
+            .add_text(1, (0.1, 0.2), "A STAMP", 14.0, (1.0, 0.0, 0.0))
+            .unwrap();
+        session.save().unwrap();
+    }
+    {
+        let mut session = PdfEditSession::open(&second).unwrap();
+        session
+            .add_text(1, (0.2, 0.3), "B STAMP", 16.0, (0.0, 0.0, 1.0))
+            .unwrap();
+        session.save().unwrap();
+    }
+    let mut session = PdfEditSession::open(&first).unwrap();
+    session.merge_pdf(&second).expect("merge should succeed");
+    assert_eq!(session.page_count(), 2);
+    assert_eq!(session.page_size(1).unwrap(), (200.0, 400.0));
+    assert_eq!(session.page_size(2).unwrap(), (300.0, 500.0));
+    let first_stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(first_stamps.len(), 1);
+    assert_eq!(first_stamps[0].text, "A STAMP");
+    let first_id = first_stamps[0].id;
+    let second_stamps = session.list_text_stamps(2).unwrap();
+    assert_eq!(second_stamps.len(), 1);
+    assert_eq!(second_stamps[0].text, "B STAMP");
+    let second_id = second_stamps[0].id;
+
+    let doc = LopdfDocument::load(&first).unwrap();
+    for page in 1..=2 {
+        let streams = stamp_stream_ids(&doc, page);
+        assert_eq!(streams.len(), 1);
+        assert!(matches!(
+            doc.objects.get(&streams[0]),
+            Some(Object::Stream(_))
+        ));
+    }
+    assert_eq!(notes_core::page_count(&first).unwrap(), 2);
+    if let Some(text) = pdf_text(&first) {
+        assert!(text.contains("A STAMP"), "got: {text:?}");
+        assert!(text.contains("B STAMP"), "got: {text:?}");
+    }
+    for page in 1..=2 {
+        let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+            .render_page(&first, page, 72)
+            .expect("merged stamped PDF should render");
+        let png = fs::read(rendered).expect("read rendered PNG");
+        assert_eq!(&png[..4], b"\x89PNG");
+    }
+
+    session
+        .move_text_stamp(2, second_id, (0.5, 0.6))
+        .expect("move merged-page stamp");
+    session
+        .delete_text_stamp(1, first_id)
+        .expect("delete original-page stamp");
+    session.save().unwrap();
+    drop(session);
+
+    let reloaded = PdfEditSession::open(&first).unwrap();
+    assert!(reloaded.list_text_stamps(1).unwrap().is_empty());
+    let moved = reloaded.list_text_stamps(2).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].id, second_id);
+    assert_eq!(moved[0].text, "B STAMP");
+    assert!((moved[0].pos_norm.0 - 0.5).abs() < 1e-3);
+    assert!((moved[0].pos_norm.1 - 0.6).abs() < 1e-3);
+    drop(reloaded);
+    let doc = LopdfDocument::load(&first).unwrap();
+    assert_eq!(stamp_stream_ids(&doc, 2).len(), 1);
+    assert!(stamp_stream_ids(&doc, 1).is_empty());
+    if let Some(text) = pdf_text(&first) {
+        assert!(!text.contains("A STAMP"), "got: {text:?}");
+        assert!(text.contains("B STAMP"), "got: {text:?}");
+    }
+    notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&first, 2, 72)
+        .expect("edited merged page should render");
+}
+
+#[test]
+fn merge_pdf_preserves_external_page_sizes_order_and_content() {
+    let dir = TempDir::new("merge-external");
+    let first = dir.file("a.pdf");
+    let second = dir.file("b.pdf");
+    build_pdf(&first, &[page("A1", 200.0, 400.0)], false);
+    build_pdf(
+        &second,
+        &[page("B1", 300.0, 500.0), page("B2", 250.0, 400.0)],
+        false,
+    );
+    let mut session = PdfEditSession::open(&first).unwrap();
+    session.merge_pdf(&second).expect("merge should succeed");
+    assert_eq!(session.page_count(), 3);
+    assert_eq!(session.page_size(1).unwrap(), (200.0, 400.0));
+    assert_eq!(session.page_size(2).unwrap(), (300.0, 500.0));
+    assert_eq!(session.page_size(3).unwrap(), (250.0, 400.0));
+    let doc = LopdfDocument::load(&first).unwrap();
+    assert_eq!(doc.get_pages().len(), 3);
+    assert!(page_content(&doc, 1).contains("A1"));
+    assert!(page_content(&doc, 2).contains("B1"));
+    assert!(page_content(&doc, 3).contains("B2"));
+    for page in 1..=3 {
+        notes_core::PdfRenderer::new(dir.file("cache"))
+            .render_page(&first, page, 72)
+            .expect("merged external page should render");
+    }
+}
+
+#[test]
+fn merge_pdf_copies_annotations_links_resources_and_page_refs() {
+    let dir = TempDir::new("merge-annot");
+    let first = dir.file("a.pdf");
+    build_pdf(&first, &[page("A1", 200.0, 400.0)], false);
+    let exported = dir.file("export.pdf");
+    let document = Document::new(vec![Block::Paragraph(vec![
+        Inline::Text("See ".to_string()),
+        Inline::Link {
+            text: vec![Inline::Text("Example".to_string())],
+            url: "https://example.com".to_string(),
+        },
+    ])]);
+    let bytes = document_to_pdf_with_options(
+        &document,
+        Some("Export"),
+        &ExportOptions {
+            base_dir: None,
+            page_numbers: false,
+        },
+    )
+    .expect("export");
+    fs::write(&exported, &bytes).unwrap();
+    {
+        let mut doc = LopdfDocument::load(&exported).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let annot_id = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_reference()
+            .unwrap();
+        doc.get_dictionary_mut(annot_id)
+            .unwrap()
+            .set("P", Object::Reference(page_id));
+        doc.save(&exported).unwrap();
+    }
+    let mut session = PdfEditSession::open(&first).unwrap();
+    session.merge_pdf(&exported).expect("merge should succeed");
+    assert_eq!(session.page_count(), 2);
+    let doc = LopdfDocument::load(&first).unwrap();
+    let page2_id = *doc.get_pages().get(&2).unwrap();
+    let annots = annotations(&doc, 2);
+    assert_eq!(annots.len(), 1);
+    let annot = annots[0];
+    assert_eq!(subtype(annot), "Link");
+    let action = annot.get(b"A").unwrap().as_dict().unwrap();
+    assert_eq!(name_of(action.get(b"S").unwrap()), "URI");
+    assert_eq!(
+        action.get(b"URI").unwrap().as_str().unwrap(),
+        b"https://example.com"
+    );
+    assert_eq!(
+        annot.get(b"P").unwrap().as_reference().unwrap(),
+        page2_id,
+        "annotation /P should point to the new page id"
+    );
+    assert!(
+        !page_fonts(&doc, 2).is_empty(),
+        "exported page resources should be copied"
+    );
+    if let Some(text) = pdf_text(&first) {
+        assert!(text.contains("Example"), "got: {text:?}");
+    }
+    notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&first, 2, 72)
+        .expect("merged annotated page should render");
+}
+
+#[test]
+fn merge_pdf_invalid_other_fails_without_corrupting_current_document() {
+    let dir = TempDir::new("merge-invalid");
+    let first = dir.file("a.pdf");
+    build_pdf(&first, &[page("A1", 200.0, 400.0)], false);
+    let bad = dir.file("bad.pdf");
+    fs::write(&bad, b"not a pdf at all").unwrap();
+    let mut session = PdfEditSession::open(&first).unwrap();
+    let result = session.merge_pdf(&bad);
+    assert!(
+        result.is_err(),
+        "invalid source PDF should fail (in-process and pdfunite fallback)"
+    );
+    assert_eq!(session.page_count(), 1);
+    drop(session);
+    let doc = LopdfDocument::load(&first).unwrap();
+    assert_eq!(doc.get_pages().len(), 1);
+    assert!(page_content(&doc, 1).contains("A1"));
 }

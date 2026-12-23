@@ -17,10 +17,13 @@ pub mod workspace;
 pub use csv::{MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_csv};
 pub use document::{Block, Document, Inline};
 pub use error::{CoreError, Result};
-pub use export::document_to_pdf;
+pub use export::{ExportOptions, document_to_pdf, document_to_pdf_with_options};
+pub use gridcraft_core::Region;
 pub use html::parse_html;
 pub use markdown::parse_markdown;
-pub use office::{parse_docx, parse_pptx, parse_xlsx};
+pub use office::{
+    TR_TR, parse_docx, parse_pptx, parse_xlsx, parse_xlsx_with_region, xlsx_region_for_language,
+};
 pub use pdf::{
     DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfRenderer, build_pdftoppm_args, cache_key, clamp_dpi,
     page_count, parse_pdfinfo_pages,

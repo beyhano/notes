@@ -17,8 +17,9 @@ use gpui::{
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{
-    Block, CoreError, Document, Inline, SearchHit, Workspace, document_to_pdf, parse_csv,
-    parse_docx, parse_html, parse_markdown, parse_pptx, parse_xlsx,
+    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace,
+    document_to_pdf_with_options, parse_csv, parse_docx, parse_html, parse_markdown, parse_pptx,
+    parse_xlsx_with_region, xlsx_region_for_language,
 };
 
 use crate::config::{
@@ -919,7 +920,10 @@ impl AppShell {
                         Ok(bytes) => {
                             let parsed = match kind {
                                 FileKind::Docx => parse_docx(&bytes),
-                                FileKind::Xlsx => parse_xlsx(&bytes),
+                                FileKind::Xlsx => parse_xlsx_with_region(
+                                    &bytes,
+                                    xlsx_region_for_language(self.language.code()),
+                                ),
                                 FileKind::Pptx => parse_pptx(&bytes),
                                 FileKind::Csv => parse_csv(&bytes),
                                 _ => return,
@@ -1236,7 +1240,10 @@ impl AppShell {
                 let bytes = workspace.read_bytes(path).map_err(|err| err.to_string())?;
                 match kind {
                     FileKind::Docx => parse_docx(&bytes),
-                    FileKind::Xlsx => parse_xlsx(&bytes),
+                    FileKind::Xlsx => parse_xlsx_with_region(
+                        &bytes,
+                        xlsx_region_for_language(self.language.code()),
+                    ),
                     FileKind::Pptx => parse_pptx(&bytes),
                     FileKind::Csv => parse_csv(&bytes),
                     _ => {
@@ -1277,6 +1284,22 @@ impl AppShell {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| root.clone(), |parent| root.join(parent));
+        let base_dir = self.workspace.as_ref().and_then(|workspace| {
+            let root = workspace.root();
+            let full = root.join(&path);
+            if full.is_file() {
+                Some(
+                    full.parent()
+                        .map_or_else(|| root.to_path_buf(), Path::to_path_buf),
+                )
+            } else {
+                None
+            }
+        });
+        let options = ExportOptions {
+            base_dir,
+            page_numbers: true,
+        };
         let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let selected = match receiver.await {
@@ -1308,7 +1331,7 @@ impl AppShell {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = document_to_pdf(&document, title.as_deref())
+                    let bytes = document_to_pdf_with_options(&document, title.as_deref(), &options)
                         .map_err(|err| err.to_string())?;
                     write_export_atomic(&dest_for_task, &bytes).map_err(|err| err.to_string())?;
                     Ok::<PathBuf, String>(dest_for_task)
@@ -1598,6 +1621,19 @@ impl AppShell {
             TextKey::StatusLanguage,
             &[language.display_name()],
         ));
+        self.html_cache.clear();
+        let active_office = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| {
+                matches!(
+                    tab.kind,
+                    FileKind::Docx | FileKind::Xlsx | FileKind::Pptx | FileKind::Csv
+                )
+            });
+        if active_office {
+            self.update_preview_for_active_tab(cx);
+        }
         if let Err(err) = self.config.save() {
             self.last_error = Some(tr_args(
                 language,

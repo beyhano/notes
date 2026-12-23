@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lopdf::Document as LopdfDocument;
 use notes_core::{
-    Block, Document, Inline, PdfRenderer, document_to_pdf, page_count, parse_csv, parse_docx,
-    parse_markdown, parse_pptx, parse_xlsx,
+    Block, Document, ExportOptions, Inline, PdfRenderer, document_to_pdf,
+    document_to_pdf_with_options, page_count, parse_csv, parse_docx, parse_markdown, parse_pptx,
+    parse_xlsx,
 };
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -430,4 +431,355 @@ fn deep_nesting_and_wide_tables_are_capped_without_panicking() {
     let pdf = dir.file("out.pdf");
     fs::write(&pdf, &bytes).expect("write pdf");
     render_ok(&pdf, &dir.file("cache"), 1);
+}
+
+fn encode_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                if (x + y) % 2 == 0 {
+                    data.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    data.extend_from_slice(&[0, 0, 255, 0]);
+                }
+            }
+        }
+        writer.write_image_data(&data).unwrap();
+    }
+    bytes
+}
+
+const TINY_JPEG: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02, 0x03, 0x02, 0x02, 0x03,
+    0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05, 0x05, 0x04, 0x04, 0x05, 0x0A, 0x07,
+    0x07, 0x06, 0x08, 0x0C, 0x0A, 0x0C, 0x0C, 0x0B, 0x0A, 0x0B, 0x0B, 0x0D, 0x0E, 0x12, 0x10, 0x0D,
+    0x0E, 0x11, 0x0E, 0x0B, 0x0B, 0x10, 0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15, 0x0C, 0x0F,
+    0x17, 0x18, 0x16, 0x14, 0x18, 0x12, 0x14, 0x15, 0x14, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x03, 0x04,
+    0x04, 0x05, 0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0D, 0x0B, 0x0D, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+    0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x03, 0x00, 0x04, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01,
+    0x03, 0x11, 0x01, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04,
+    0x03, 0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05,
+    0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1,
+    0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A,
+    0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+    0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5,
+    0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3,
+    0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9,
+    0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xC4, 0x00, 0x1F, 0x01,
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5,
+    0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02,
+    0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+    0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52,
+    0xF0, 0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A,
+    0x26, 0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47,
+    0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67,
+    0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86,
+    0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4,
+    0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2,
+    0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9,
+    0xDA, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7,
+    0xF8, 0xF9, 0xFA, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F,
+    0x00, 0xF9, 0xC9, 0x10, 0x46, 0xA4, 0x02, 0x48, 0xC9, 0x3F, 0x33, 0x13, 0xD4, 0xE7, 0xBF, 0xD7,
+    0xA7, 0x6A, 0x28, 0xA2, 0xBF, 0x0E, 0x94, 0x9C, 0xDB, 0x94, 0x9D, 0xDB, 0x3F, 0xD5, 0x18, 0xC5,
+    0x45, 0x28, 0xC5, 0x59, 0x23, 0xFF, 0xD9,
+];
+
+#[test]
+fn local_png_and_jpeg_images_embed_and_unsafe_paths_fall_back() {
+    let dir = TempDir::new("images");
+    let base = dir.file("base");
+    fs::create_dir_all(&base).expect("create base dir");
+    fs::write(base.join("pic.png"), encode_png(4, 3)).expect("write png");
+    fs::write(base.join("photo.jpg"), TINY_JPEG).expect("write jpeg");
+    fs::write(dir.file("outside.png"), encode_png(4, 3)).expect("write outside png");
+    fs::write(base.join("fake.png"), b"not an image").expect("write fake png");
+
+    let document = Document::new(vec![
+        Block::Image {
+            alt: "PNG alt".to_string(),
+            src: "pic.png".to_string(),
+        },
+        Block::Image {
+            alt: "JPEG alt".to_string(),
+            src: "photo.jpg".to_string(),
+        },
+        Block::Image {
+            alt: "missing".to_string(),
+            src: "missing.png".to_string(),
+        },
+        Block::Image {
+            alt: "escape".to_string(),
+            src: "../outside.png".to_string(),
+        },
+        Block::Image {
+            alt: "remote".to_string(),
+            src: "https://example.com/x.png".to_string(),
+        },
+        Block::Image {
+            alt: "fake".to_string(),
+            src: "fake.png".to_string(),
+        },
+        Block::Paragraph(vec![
+            text("Inline "),
+            Inline::Image {
+                alt: "inline alt".to_string(),
+                src: "pic.png".to_string(),
+            },
+            text(" after"),
+        ]),
+    ]);
+    let options = ExportOptions {
+        base_dir: Some(base),
+        page_numbers: false,
+    };
+    let bytes = document_to_pdf_with_options(&document, None, &options).expect("export");
+    let pdf = dir.file("images.pdf");
+    fs::write(&pdf, &bytes).expect("write pdf");
+
+    let loaded = LopdfDocument::load(&pdf).expect("valid PDF");
+    let mut image_xobjects = Vec::new();
+    for object in loaded.objects.values() {
+        if let Ok(stream) = object.as_stream()
+            && stream.dict.get(b"Subtype").and_then(|v| v.as_name()).ok()
+                == Some(b"Image".as_slice())
+        {
+            image_xobjects.push(stream.dict.clone());
+        }
+    }
+    assert_eq!(
+        image_xobjects.len(),
+        2,
+        "only the PNG and JPEG should be embedded (and deduplicated)"
+    );
+    let has_png = image_xobjects.iter().any(|dict| {
+        dict.get(b"Width").and_then(|v| v.as_i64()).ok() == Some(4)
+            && dict.get(b"Height").and_then(|v| v.as_i64()).ok() == Some(3)
+            && dict.get(b"Filter").and_then(|v| v.as_name()).ok() == Some(b"FlateDecode".as_slice())
+            && dict.get(b"ColorSpace").and_then(|v| v.as_name()).ok()
+                == Some(b"DeviceRGB".as_slice())
+    });
+    let has_jpeg = image_xobjects.iter().any(|dict| {
+        dict.get(b"Width").and_then(|v| v.as_i64()).ok() == Some(4)
+            && dict.get(b"Height").and_then(|v| v.as_i64()).ok() == Some(3)
+            && dict.get(b"Filter").and_then(|v| v.as_name()).ok() == Some(b"DCTDecode".as_slice())
+            && dict.get(b"ColorSpace").and_then(|v| v.as_name()).ok()
+                == Some(b"DeviceRGB".as_slice())
+    });
+    assert!(has_png, "expected FlateDecode RGB PNG XObject");
+    assert!(has_jpeg, "expected DCTDecode RGB JPEG XObject");
+
+    let page_id = *loaded.get_pages().get(&1).expect("page 1");
+    let page = loaded.get_dictionary(page_id).expect("page dict");
+    let resources_ref = page
+        .get(b"Resources")
+        .and_then(|v| v.as_reference())
+        .expect("resources ref");
+    let resources = loaded.get_dictionary(resources_ref).expect("resources");
+    let xobjects = resources
+        .get(b"XObject")
+        .and_then(|v| v.as_dict())
+        .expect("xobject dict");
+    assert_eq!(xobjects.len(), 2);
+
+    if let Some(text) = pdf_text(&pdf) {
+        for expected in [
+            "[Image: missing]",
+            "[Image: escape]",
+            "[Image: remote]",
+            "[Image: fake]",
+            "Inline",
+            "after",
+        ] {
+            assert!(
+                text.contains(expected),
+                "pdftotext should contain {expected:?}, got: {text:?}"
+            );
+        }
+        assert!(!text.contains("PNG alt"), "got: {text:?}");
+        assert!(!text.contains("JPEG alt"), "got: {text:?}");
+        assert!(!text.contains("inline alt"), "got: {text:?}");
+    }
+    render_ok(&pdf, &dir.file("cache"), 1);
+}
+
+#[test]
+fn links_become_clickable_annotations_and_invalid_urls_do_not() {
+    let long_text = "Long Link Text ".repeat(30);
+    let document = Document::new(vec![
+        Block::Paragraph(vec![
+            text("See "),
+            Inline::Link {
+                text: vec![text("Example")],
+                url: "https://example.com".to_string(),
+            },
+            text(" and "),
+            Inline::Link {
+                text: vec![text("Mail")],
+                url: "mailto:test@example.com".to_string(),
+            },
+            text(" and "),
+            Inline::Link {
+                text: vec![text("Bad")],
+                url: "not a url".to_string(),
+            },
+        ]),
+        Block::Paragraph(vec![Inline::Link {
+            text: vec![text(&long_text)],
+            url: "http://example.com/long".to_string(),
+        }]),
+    ]);
+    let options = ExportOptions {
+        base_dir: None,
+        page_numbers: false,
+    };
+    let bytes = document_to_pdf_with_options(&document, None, &options).expect("export");
+    let dir = TempDir::new("links");
+    let pdf = dir.file("links.pdf");
+    fs::write(&pdf, &bytes).expect("write pdf");
+
+    let loaded = LopdfDocument::load(&pdf).expect("valid PDF");
+    let page_id = *loaded.get_pages().get(&1).expect("page 1");
+    let page = loaded.get_dictionary(page_id).expect("page dict");
+    let annots = page
+        .get(b"Annots")
+        .and_then(|v| v.as_array())
+        .expect("annots");
+    let mut uris = Vec::new();
+    for annot_ref in annots {
+        let annot = loaded
+            .get_dictionary(annot_ref.as_reference().expect("annotation ref"))
+            .expect("annotation dict");
+        assert_eq!(
+            annot.get(b"Subtype").and_then(|v| v.as_name()).ok(),
+            Some(b"Link".as_slice())
+        );
+        let action = annot
+            .get(b"A")
+            .and_then(|v| v.as_dict())
+            .expect("action dict");
+        assert_eq!(
+            action.get(b"S").and_then(|v| v.as_name()).ok(),
+            Some(b"URI".as_slice())
+        );
+        let uri = action
+            .get(b"URI")
+            .and_then(|v| v.as_str())
+            .expect("uri string");
+        uris.push(String::from_utf8_lossy(uri).into_owned());
+        let rect = annot.get(b"Rect").and_then(|v| v.as_array()).expect("rect");
+        assert_eq!(rect.len(), 4);
+        let x1 = rect[0].as_float_f64().expect("x1");
+        let y1 = rect[1].as_float_f64().expect("y1");
+        let x2 = rect[2].as_float_f64().expect("x2");
+        let y2 = rect[3].as_float_f64().expect("y2");
+        assert!(
+            x1 >= 0.0 && x2 <= 595.5 && x2 > x1,
+            "bad rect x: {x1}..{x2}"
+        );
+        assert!(
+            y1 >= 0.0 && y2 <= 842.0 && y2 > y1,
+            "bad rect y: {y1}..{y2}"
+        );
+        assert_eq!(
+            annot
+                .get(b"Border")
+                .and_then(|v| v.as_array())
+                .expect("border")
+                .len(),
+            3
+        );
+    }
+    assert_eq!(
+        uris.iter()
+            .filter(|uri| *uri == "https://example.com")
+            .count(),
+        1
+    );
+    assert_eq!(
+        uris.iter()
+            .filter(|uri| *uri == "mailto:test@example.com")
+            .count(),
+        1
+    );
+    assert!(
+        uris.iter()
+            .filter(|uri| *uri == "http://example.com/long")
+            .count()
+            >= 2,
+        "wrapped link should produce multiple annotations, got {uris:?}"
+    );
+    assert!(!uris.iter().any(|uri| uri == "not a url"));
+    assert_eq!(uris.len(), annots.len());
+
+    if let Some(text) = pdf_text(&pdf) {
+        for expected in ["Example", "Mail", "Bad", "Long Link Text"] {
+            assert!(
+                text.contains(expected),
+                "pdftotext should contain {expected:?}, got: {text:?}"
+            );
+        }
+    }
+    render_ok(&pdf, &dir.file("cache"), 1);
+}
+
+#[test]
+fn page_numbers_footer_can_be_enabled_or_disabled() {
+    let single = Document::new(vec![Block::Paragraph(vec![text("Hello page")])]);
+    let bytes = document_to_pdf(&single, None).expect("export single");
+    let dir = TempDir::new("page-numbers");
+    let single_pdf = dir.file("single.pdf");
+    fs::write(&single_pdf, &bytes).expect("write pdf");
+    if let Some(text) = pdf_text(&single_pdf) {
+        assert!(text.contains("1 / 1"), "got: {text:?}");
+    }
+    render_ok(&single_pdf, &dir.file("cache"), 1);
+
+    let mut markdown = String::new();
+    for index in 0..120 {
+        markdown.push_str(&format!(
+            "Paragraph number {index} with enough repeated content to wrap across lines and fill pages.\n\n"
+        ));
+    }
+    let long = parse_markdown(&markdown).expect("parse markdown");
+    let bytes = document_to_pdf(&long, None).expect("export long");
+    let long_pdf = dir.file("long.pdf");
+    fs::write(&long_pdf, &bytes).expect("write long pdf");
+    let pages = page_count(&long_pdf).expect("page count");
+    assert!(pages > 1, "expected multiple pages, got {pages}");
+    if let Some(text) = pdf_text(&long_pdf) {
+        assert!(text.contains(&format!("1 / {pages}")), "got: {text:?}");
+        assert!(
+            text.contains(&format!("{pages} / {pages}")),
+            "got: {text:?}"
+        );
+    }
+    render_ok(&long_pdf, &dir.file("cache"), pages);
+
+    let options = ExportOptions {
+        base_dir: None,
+        page_numbers: false,
+    };
+    let bytes = document_to_pdf_with_options(&single, None, &options).expect("export no numbers");
+    let no_numbers_pdf = dir.file("no-numbers.pdf");
+    fs::write(&no_numbers_pdf, &bytes).expect("write pdf");
+    if let Some(text) = pdf_text(&no_numbers_pdf) {
+        assert!(!text.contains("1 / 1"), "unexpected footer: {text:?}");
+    }
+    render_ok(&no_numbers_pdf, &dir.file("cache"), 1);
 }

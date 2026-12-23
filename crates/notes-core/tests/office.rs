@@ -11,7 +11,11 @@ use craft_wordmodel::{
     Block as WordBlock, Cell, CharProps, Document as WordDocument, ListKind, Paragraph, Row, Table,
     para_block,
 };
-use notes_core::{Block, CoreError, Inline, parse_docx, parse_pptx, parse_xlsx};
+use gridcraft_core::region::{DateOrder, Grouping};
+use notes_core::{
+    Block, CoreError, Inline, TR_TR, parse_docx, parse_pptx, parse_xlsx, parse_xlsx_with_region,
+    xlsx_region_for_language,
+};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -599,13 +603,13 @@ fn xlsx_date1904_workbook_shifts_serial_dates() {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>"#;
-    let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+    let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cellXfs count="2">
     <xf numFmtId="0"/>
     <xf numFmtId="14"/>
   </cellXfs>
-</styleSheet>"#;
+</styleSheet>"##;
     let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -861,4 +865,246 @@ fn malformed_and_missing_office_parts_return_parse_errors() {
 
     let no_slides = make_zip(&[("ppt/presentation.xml", "<p:presentation/>")]);
     assert!(matches!(parse_pptx(&no_slides), Err(CoreError::Parse(_))));
+}
+
+fn cell_strings(cells: &[Vec<Inline>]) -> Vec<String> {
+    cells
+        .iter()
+        .map(|cell| match cell.as_slice() {
+            [Inline::Text(text)] => text.clone(),
+            [] => String::new(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+fn xlsx_fixture(styles: &str, sheet: &str) -> Vec<u8> {
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    make_zip(&[
+        ("xl/workbook.xml", workbook),
+        ("xl/_rels/workbook.xml.rels", rels),
+        ("xl/styles.xml", styles),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ])
+}
+
+#[test]
+fn xlsx_region_lookup_and_turkish_region_conventions() {
+    assert_eq!(xlsx_region_for_language("tr").tag, "tr-TR");
+    assert_eq!(xlsx_region_for_language(" TR ").tag, "tr-TR");
+    assert_eq!(xlsx_region_for_language("tr-TR").tag, "tr-TR");
+    assert_eq!(xlsx_region_for_language("de").tag, "de-DE");
+    assert_eq!(xlsx_region_for_language("DE").tag, "de-DE");
+    assert_eq!(xlsx_region_for_language("en").tag, "en-US");
+    assert_eq!(xlsx_region_for_language("fr").tag, "en-US");
+
+    assert_eq!(TR_TR.decimal, ',');
+    assert_eq!(TR_TR.group, '.');
+    assert_eq!(TR_TR.grouping, Grouping::Thousands);
+    assert_eq!(TR_TR.date_order, DateOrder::Dmy);
+    assert_eq!(TR_TR.date_sep, '.');
+    assert_eq!(TR_TR.time_sep, ':');
+    assert_eq!(TR_TR.short_date, "dd.mm.yyyy");
+    assert_eq!(TR_TR.datetime, "dd.mm.yyyy hh:mm");
+    assert_eq!(TR_TR.long_date, "d MMMM yyyy dddd");
+    assert_eq!(TR_TR.short_time, "hh:mm");
+    assert_eq!(TR_TR.long_time, "hh:mm:ss");
+    assert_eq!(TR_TR.months.len(), 12);
+    assert_eq!(TR_TR.months[0], "Ocak");
+    assert_eq!(TR_TR.months[11], "Aralık");
+    assert_eq!(TR_TR.months_abbr.len(), 12);
+    assert_eq!(TR_TR.months_abbr[11], "Ara");
+    assert_eq!(TR_TR.weekdays.len(), 7);
+    assert_eq!(TR_TR.weekdays[0], "Pazar");
+    assert_eq!(TR_TR.weekdays[6], "Cumartesi");
+    assert_eq!(TR_TR.weekdays_abbr.len(), 7);
+    assert_eq!(TR_TR.am_pm, ["ÖÖ", "ÖS"]);
+    assert_eq!(TR_TR.currency, "₺");
+    assert!(TR_TR.currency_format.contains("₺"));
+    assert!(TR_TR.currency_format_int.contains("₺"));
+}
+
+#[test]
+fn xlsx_regional_number_and_date_formatting_follow_the_region() {
+    let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="4">
+    <numFmt numFmtId="164" formatCode="#,##0.00"/>
+    <numFmt numFmtId="165" formatCode="dd mmmm yyyy"/>
+    <numFmt numFmtId="166" formatCode="0.00%"/>
+    <numFmt numFmtId="167" formatCode="h:mm AM/PM"/>
+  </numFmts>
+  <cellXfs count="8">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="22"/>
+    <xf numFmtId="165"/>
+    <xf numFmtId="166"/>
+    <xf numFmtId="4"/>
+    <xf numFmtId="167"/>
+  </cellXfs>
+</styleSheet>"##;
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>General</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>CustomNumber</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>BuiltinNumber</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>Date14</t></is></c>
+      <c r="E1" t="inlineStr"><is><t>DateTime22</t></is></c>
+      <c r="F1" t="inlineStr"><is><t>MonthName</t></is></c>
+      <c r="G1" t="inlineStr"><is><t>Percent</t></is></c>
+      <c r="H1" t="inlineStr"><is><t>TwelveHour</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>1.5</v></c>
+      <c r="B2" s="1"><v>1234.5</v></c>
+      <c r="C2" s="6"><v>1234.5</v></c>
+      <c r="D2" s="2"><v>46379</v></c>
+      <c r="E2" s="3"><v>46379.5</v></c>
+      <c r="F2" s="4"><v>46379</v></c>
+      <c r="G2" s="5"><v>0.1234</v></c>
+      <c r="H2" s="7"><v>46379.25</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let bytes = xlsx_fixture(styles, sheet);
+
+    let expected = |general: &str,
+                    custom: &str,
+                    builtin: &str,
+                    date: &str,
+                    datetime: &str,
+                    month: &str,
+                    percent: &str,
+                    twelve: &str| {
+        [
+            general, custom, builtin, date, datetime, month, percent, twelve,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+    };
+
+    let en = parse_xlsx(&bytes).expect("en-US parse");
+    let Block::Table { rows, .. } = &en.blocks[1] else {
+        panic!("expected table");
+    };
+    assert_eq!(
+        cell_strings(&rows[0]),
+        expected(
+            "1.5",
+            "1,234.50",
+            "1,234.50",
+            "12/23/2026",
+            "12/23/2026 12:00",
+            "23 December 2026",
+            "12.34%",
+            "6:00 AM",
+        )
+    );
+
+    for region in [&TR_TR, xlsx_region_for_language("de")] {
+        let doc = parse_xlsx_with_region(&bytes, region).expect("regional parse");
+        let Block::Table { rows, .. } = &doc.blocks[1] else {
+            panic!("expected table");
+        };
+        assert_eq!(
+            cell_strings(&rows[0]),
+            expected(
+                "1,5",
+                "1.234,50",
+                "1.234,50",
+                "23.12.2026",
+                "23.12.2026 12:00",
+                if region.tag == "tr-TR" {
+                    "23 Aralık 2026"
+                } else {
+                    "23 Dezember 2026"
+                },
+                "12,34%",
+                if region.tag == "tr-TR" {
+                    "6:00 ÖÖ"
+                } else {
+                    "6:00 AM"
+                },
+            )
+        );
+    }
+}
+
+#[test]
+fn xlsx_formula_cells_keep_cached_results_and_show_uncached_formulas() {
+    let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="2">
+    <xf numFmtId="0"/>
+    <xf numFmtId="4"/>
+  </cellXfs>
+</styleSheet>"##;
+    let long_formula = "X".repeat(250);
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Header</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><f>1+1</f><v>2</v></c>
+      <c r="B2" s="1"><f>A2*2</f><v>4</v></c>
+      <c r="C2" t="str"><f>CONCAT("a","b")</f><v>ab</v></c>
+      <c r="D2" t="b"><f>1=1</f><v>1</v></c>
+      <c r="E2" t="e"><f>1/0</f><v>#DIV/0!</v></c>
+      <c r="F2"><f>SUM(A2:B2)</f></c>
+      <c r="G2"><f>  A2  *  2  </f></c>
+      <c r="H2" t="d"><f>DATE(2026,12,23)</f><v>2026-12-23</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><f t="shared" ref="A3:A4" si="0">SUM(1,2)</f></c>
+      <c r="C3"><f t="shared" si="0"/><v>7</v></c>
+      <c r="D3"><f>{long_formula}</f></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+    );
+    let bytes = xlsx_fixture(styles, &sheet);
+    let document = parse_xlsx(&bytes).expect("xlsx parse");
+    let Block::Table { rows, .. } = &document.blocks[1] else {
+        panic!("expected table");
+    };
+    assert_eq!(
+        cell_strings(&rows[0]),
+        vec![
+            "2",
+            "4.00",
+            "ab",
+            "TRUE",
+            "#DIV/0!",
+            "=SUM(A2:B2)",
+            "=A2  *  2",
+            "2026-12-23",
+        ]
+    );
+    assert_eq!(
+        cell_strings(&rows[1]),
+        vec![
+            "=SUM(1,2)".to_string(),
+            String::new(),
+            "7".to_string(),
+            format!("={}", "X".repeat(200)),
+        ]
+    );
 }
