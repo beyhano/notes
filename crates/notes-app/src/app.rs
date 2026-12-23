@@ -17,7 +17,7 @@ use gpui::{
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{
-    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace,
+    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace, document_to_docx,
     document_to_pdf_with_options, parse_csv, parse_docx, parse_html, parse_markdown, parse_pptx,
     parse_xlsx_with_region, xlsx_region_for_language,
 };
@@ -1191,6 +1191,15 @@ impl AppShell {
                         cx.notify();
                     }
                 }
+                PaletteAction::ExportActiveDocx => {
+                    if let Some(path) = self.active_path() {
+                        self.start_export_docx(path, window, cx);
+                    } else {
+                        self.last_error =
+                            Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
+                        cx.notify();
+                    }
+                }
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
@@ -1213,6 +1222,7 @@ impl AppShell {
         &self,
         path: &Path,
         kind: FileKind,
+        format: ExportFormat,
         cx: &App,
     ) -> std::result::Result<Document, String> {
         match kind {
@@ -1247,19 +1257,33 @@ impl AppShell {
                     FileKind::Pptx => parse_pptx(&bytes),
                     FileKind::Csv => parse_csv(&bytes),
                     _ => {
-                        return Err(tr(self.language, TextKey::ExportUnsupported).to_string());
+                        return Err(tr(self.language, format.unsupported_key()).to_string());
                     }
                 }
                 .map_err(|err| err.to_string())
             }
-            FileKind::Pdf => Err(tr(self.language, TextKey::ExportUnsupported).to_string()),
+            FileKind::Pdf => Err(tr(self.language, format.unsupported_key()).to_string()),
         }
     }
 
     fn start_export_pdf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export(path, ExportFormat::Pdf, window, cx);
+    }
+
+    fn start_export_docx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export(path, ExportFormat::Docx, window, cx);
+    }
+
+    fn start_export(
+        &mut self,
+        path: PathBuf,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let kind = FileKind::from_path(&path);
         if !kind.is_exportable() {
-            self.last_error = Some(tr(self.language, TextKey::ExportUnsupported).to_string());
+            self.last_error = Some(tr(self.language, format.unsupported_key()).to_string());
             cx.notify();
             return;
         }
@@ -1268,10 +1292,10 @@ impl AppShell {
             cx.notify();
             return;
         };
-        let document = match self.resolve_export_document(&path, kind, cx) {
+        let document = match self.resolve_export_document(&path, kind, format, cx) {
             Ok(document) => document,
             Err(err) => {
-                self.last_error = Some(tr_args(self.language, TextKey::ExportFailed, &[&err]));
+                self.last_error = Some(tr_args(self.language, format.error_key(), &[&err]));
                 cx.notify();
                 return;
             }
@@ -1279,7 +1303,7 @@ impl AppShell {
         let title = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned());
-        let suggested = pdf_suggested_name(&path);
+        let suggested = format.suggested_name(&path);
         let directory = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1315,24 +1339,30 @@ impl AppShell {
                 Ok(Err(err)) => {
                     let error_text = err.to_string();
                     this.update_in(cx, |this, _window, cx| {
-                        this.last_error = Some(tr_args(
-                            this.language,
-                            TextKey::ExportFailed,
-                            &[&error_text],
-                        ));
+                        this.last_error =
+                            Some(tr_args(this.language, format.error_key(), &[&error_text]));
                         cx.notify();
                     })
                     .ok();
                     return;
                 }
             };
-            let dest = ensure_pdf_extension(selected);
+            let dest = format.ensure_extension(selected);
             let dest_for_task = dest.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = document_to_pdf_with_options(&document, title.as_deref(), &options)
-                        .map_err(|err| err.to_string())?;
+                    let bytes = match format {
+                        ExportFormat::Pdf => {
+                            document_to_pdf_with_options(&document, title.as_deref(), &options)
+                        }
+                        ExportFormat::Docx => document_to_docx(
+                            &document,
+                            title.as_deref(),
+                            options.base_dir.as_deref(),
+                        ),
+                    }
+                    .map_err(|err| err.to_string())?;
                     write_export_atomic(&dest_for_task, &bytes).map_err(|err| err.to_string())?;
                     Ok::<PathBuf, String>(dest_for_task)
                 })
@@ -1346,8 +1376,7 @@ impl AppShell {
                         this.last_error = None;
                     }
                     Err(err) => {
-                        this.last_error =
-                            Some(tr_args(this.language, TextKey::ExportFailed, &[&err]));
+                        this.last_error = Some(tr_args(this.language, format.error_key(), &[&err]));
                     }
                 }
                 this.restore_focus(window, cx);
@@ -2017,6 +2046,9 @@ impl AppShell {
             ContextAction::ExportPdf => {
                 self.start_export_pdf(primary, window, cx);
             }
+            ContextAction::ExportDocx => {
+                self.start_export_docx(primary, window, cx);
+            }
             ContextAction::Open => {
                 if is_dir {
                     if let Some(workspace) = self.workspace.as_ref() {
@@ -2136,6 +2168,9 @@ impl AppShell {
             }
             ContextAction::ExportPdf => {
                 self.start_export_pdf(path, window, cx);
+            }
+            ContextAction::ExportDocx => {
+                self.start_export_docx(path, window, cx);
             }
             ContextAction::CopyPath => {
                 let path_text = path.display().to_string();
@@ -4209,32 +4244,63 @@ fn plain_text_document(content: &str) -> Document {
     Document::new(blocks)
 }
 
-fn pdf_suggested_name(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .filter(|stem| !stem.is_empty())
-        .map_or_else(
-            || "export".to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
-        );
-    format!("{stem}.pdf")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Pdf,
+    Docx,
 }
 
-fn ensure_pdf_extension(mut path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-    {
-        return path;
+impl ExportFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+        }
     }
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "export".into());
-    name.push(".pdf");
-    path.set_file_name(name);
-    path
+
+    fn error_key(self) -> TextKey {
+        match self {
+            Self::Pdf => TextKey::ExportFailed,
+            Self::Docx => TextKey::ExportDocxFailed,
+        }
+    }
+
+    fn unsupported_key(self) -> TextKey {
+        match self {
+            Self::Pdf => TextKey::ExportUnsupported,
+            Self::Docx => TextKey::ExportDocxUnsupported,
+        }
+    }
+
+    fn suggested_name(self, path: &Path) -> String {
+        let stem = path
+            .file_stem()
+            .filter(|stem| !stem.is_empty())
+            .map_or_else(
+                || "export".to_string(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+        format!("{stem}.{}", self.extension())
+    }
+
+    fn ensure_extension(self, mut path: PathBuf) -> PathBuf {
+        let extension = self.extension();
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        {
+            return path;
+        }
+        let mut name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "export".into());
+        name.push(".");
+        name.push(extension);
+        path.set_file_name(name);
+        path
+    }
 }
 
 fn write_export_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -4987,18 +5053,37 @@ mod tests {
             document.blocks[1],
             Block::Paragraph(vec![Inline::Text("Second paragraph".to_string())])
         );
-        assert_eq!(pdf_suggested_name(Path::new("notes/todo.md")), "todo.pdf");
         assert_eq!(
-            ensure_pdf_extension(PathBuf::from("/tmp/out")),
+            ExportFormat::Pdf.suggested_name(Path::new("notes/todo.md")),
+            "todo.pdf"
+        );
+        assert_eq!(
+            ExportFormat::Docx.suggested_name(Path::new("notes/todo.md")),
+            "todo.docx"
+        );
+        assert_eq!(
+            ExportFormat::Pdf.ensure_extension(PathBuf::from("/tmp/out")),
             PathBuf::from("/tmp/out.pdf")
         );
         assert_eq!(
-            ensure_pdf_extension(PathBuf::from("/tmp/out.PDF")),
+            ExportFormat::Pdf.ensure_extension(PathBuf::from("/tmp/out.PDF")),
             PathBuf::from("/tmp/out.PDF")
         );
         assert_eq!(
-            ensure_pdf_extension(PathBuf::from("/tmp/out.txt")),
+            ExportFormat::Pdf.ensure_extension(PathBuf::from("/tmp/out.txt")),
             PathBuf::from("/tmp/out.txt.pdf")
+        );
+        assert_eq!(
+            ExportFormat::Docx.ensure_extension(PathBuf::from("/tmp/out")),
+            PathBuf::from("/tmp/out.docx")
+        );
+        assert_eq!(
+            ExportFormat::Docx.ensure_extension(PathBuf::from("/tmp/out.DOCX")),
+            PathBuf::from("/tmp/out.DOCX")
+        );
+        assert_eq!(
+            ExportFormat::Docx.ensure_extension(PathBuf::from("/tmp/out.txt")),
+            PathBuf::from("/tmp/out.txt.docx")
         );
     }
 

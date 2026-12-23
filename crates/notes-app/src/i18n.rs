@@ -270,10 +270,14 @@ pub enum TextKey {
     PdfMergePickerFailed,
     PdfMergePickerClosed,
     ExportPdf,
+    ExportDocx,
     CommandExportActivePdf,
+    CommandExportActiveDocx,
     ExportedTo,
     ExportFailed,
     ExportUnsupported,
+    ExportDocxFailed,
+    ExportDocxUnsupported,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1432,10 +1436,20 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "PDF olarak dışa aktar…",
             Language::German => "Als PDF exportieren…",
         },
+        TextKey::ExportDocx => match lang {
+            Language::English => "Export as DOCX…",
+            Language::Turkish => "DOCX olarak dışa aktar…",
+            Language::German => "Als DOCX exportieren…",
+        },
         TextKey::CommandExportActivePdf => match lang {
             Language::English => "Export Active File as PDF",
             Language::Turkish => "Etkin Dosyayı PDF Olarak Dışa Aktar",
             Language::German => "Aktive Datei als PDF exportieren",
+        },
+        TextKey::CommandExportActiveDocx => match lang {
+            Language::English => "Export Active File as DOCX",
+            Language::Turkish => "Etkin Dosyayı DOCX Olarak Dışa Aktar",
+            Language::German => "Aktive Datei als DOCX exportieren",
         },
         TextKey::ExportedTo => match lang {
             Language::English => "Exported to {0}",
@@ -1451,6 +1465,16 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "This file cannot be exported as PDF",
             Language::Turkish => "Bu dosya PDF olarak dışa aktarılamaz",
             Language::German => "Diese Datei kann nicht als PDF exportiert werden",
+        },
+        TextKey::ExportDocxFailed => match lang {
+            Language::English => "Could not export DOCX: {0}",
+            Language::Turkish => "DOCX dışa aktarılamadı: {0}",
+            Language::German => "DOCX konnte nicht exportiert werden: {0}",
+        },
+        TextKey::ExportDocxUnsupported => match lang {
+            Language::English => "This file cannot be exported as DOCX",
+            Language::Turkish => "Bu dosya DOCX olarak dışa aktarılamaz",
+            Language::German => "Diese Datei kann nicht als DOCX exportiert werden",
         },
     }
 }
@@ -1718,10 +1742,14 @@ mod tests {
         TextKey::PdfMergePickerFailed,
         TextKey::PdfMergePickerClosed,
         TextKey::ExportPdf,
+        TextKey::ExportDocx,
         TextKey::CommandExportActivePdf,
+        TextKey::CommandExportActiveDocx,
         TextKey::ExportedTo,
         TextKey::ExportFailed,
         TextKey::ExportUnsupported,
+        TextKey::ExportDocxFailed,
+        TextKey::ExportDocxUnsupported,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {

@@ -11,7 +11,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use craft_wordmodel::props::{Border, Borders, LineSpacing, RowProps, TableProps, Underline};
+use craft_wordmodel::{
+    Block as WordBlock, Cell, CharProps, Document as WordDocument, InlineObject, ParaProps,
+    Paragraph, Rgb, Row, Table, TextColor, para_block,
+};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dictionary};
@@ -2528,4 +2534,655 @@ pub fn document_to_pdf_with_options(
     let mut bytes = Vec::new();
     pdf.save_to(&mut bytes).map_err(CoreError::Io)?;
     Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// DOCX export
+// ---------------------------------------------------------------------------
+
+const DOCX_CODE_FONT: &str = "Consolas";
+const DOCX_MAX_TABLE_ROWS: usize = 2_000;
+const DOCX_MAX_PARAGRAPHS: usize = MAX_BLOCKS;
+const DOCX_IMAGE_MAX_WIDTH: f32 = 468.0;
+const DOCX_IMAGE_MAX_HEIGHT: f32 = 648.0;
+const DOCX_IMAGE_DPI_SCALE: f32 = 0.75;
+const DOCX_LINK_COLOR: Rgb = Rgb(0x05, 0x40, 0xA6);
+const DOCX_MUTED_COLOR: Rgb = Rgb(0x6B, 0x70, 0x78);
+const DOCX_QUOTE_COLOR: Rgb = Rgb(0x50, 0x52, 0x58);
+const DOCX_CODE_COLOR: Rgb = Rgb(0x1E, 0x1E, 0x24);
+const DOCX_CODE_BG: Rgb = Rgb(0xF5, 0xF5, 0xF7);
+const DOCX_INLINE_CODE_BG: Rgb = Rgb(0xF0, 0xF0, 0xF2);
+const DOCX_RULE_COLOR: Rgb = Rgb(0xB0, 0xB4, 0xBC);
+const DOCX_MAX_LINK_BYTES: usize = 2048;
+
+#[derive(Clone, Debug)]
+struct DocxImage {
+    media: String,
+    width: u32,
+    height: u32,
+}
+
+fn docx_heading_style(level: u8) -> String {
+    format!("Heading{}", level.clamp(1, 6))
+}
+
+fn docx_heading_size(level: u8) -> f32 {
+    match level.clamp(1, 6) {
+        1 => 22.0,
+        2 => 18.0,
+        3 => 15.0,
+        4 => 13.0,
+        5 => 12.0,
+        _ => 11.0,
+    }
+}
+
+fn docx_clean_title(title: &str) -> Option<String> {
+    let clean: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(500)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn docx_clean_link(url: &str) -> Option<String> {
+    let clean: String = url
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(DOCX_MAX_LINK_BYTES)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn docx_image_size(width: u32, height: u32) -> (f32, f32) {
+    let mut w = width as f32 * DOCX_IMAGE_DPI_SCALE;
+    let mut h = height as f32 * DOCX_IMAGE_DPI_SCALE;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let scale = (DOCX_IMAGE_MAX_WIDTH / w)
+        .min(DOCX_IMAGE_MAX_HEIGHT / h)
+        .min(1.0);
+    w = (w * scale).max(1.0);
+    h = (h * scale).max(1.0);
+    (w, h)
+}
+
+fn load_docx_image(
+    base_canonical: &Path,
+    relative: &Path,
+    canonical: &Path,
+) -> Option<(Vec<u8>, u32, u32, &'static str)> {
+    if !canonical.starts_with(base_canonical) {
+        return None;
+    }
+    let metadata = fs::metadata(canonical).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(canonical).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let extension = relative
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => {
+            let image = decode_png(&bytes)?;
+            Some((bytes, image.width, image.height, "png"))
+        }
+        "jpg" | "jpeg" => {
+            let info = parse_jpeg_info(&bytes)?;
+            Some((bytes, info.width, info.height, "jpeg"))
+        }
+        _ => None,
+    }
+}
+
+fn docx_indent_props(indent: f32) -> ParaProps {
+    if indent > 0.0 {
+        ParaProps {
+            indent_left: Some(indent),
+            ..Default::default()
+        }
+    } else {
+        ParaProps::default()
+    }
+}
+
+struct DocxBuilder {
+    doc: WordDocument,
+    base_dir: Option<PathBuf>,
+    base_canonical: Option<PathBuf>,
+    image_cache: BTreeMap<String, Option<DocxImage>>,
+    image_count: usize,
+    block_budget: usize,
+    paragraph_budget: usize,
+}
+
+struct DocxList<'a> {
+    ordered: bool,
+    start: Option<u64>,
+    items: &'a [Vec<Block>],
+}
+
+impl DocxBuilder {
+    fn new(title: Option<&str>, base_dir: Option<&Path>) -> Self {
+        let mut doc = WordDocument::new();
+        if let Some(title) = title.and_then(docx_clean_title) {
+            doc.core.title = title;
+        }
+        let base_dir = base_dir.map(Path::to_path_buf);
+        let base_canonical = base_dir
+            .as_deref()
+            .and_then(|dir| fs::canonicalize(dir).ok());
+        Self {
+            doc,
+            base_dir,
+            base_canonical,
+            image_cache: BTreeMap::new(),
+            image_count: 0,
+            block_budget: MAX_BLOCKS,
+            paragraph_budget: DOCX_MAX_PARAGRAPHS,
+        }
+    }
+
+    fn fill_inlines(
+        &mut self,
+        paragraph: &mut Paragraph,
+        inlines: &[Inline],
+        props: &CharProps,
+        remaining: &mut usize,
+        depth: usize,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        for inline in inlines {
+            if *remaining == 0 {
+                break;
+            }
+            match inline {
+                Inline::Text(text) => {
+                    let clean = sanitize_text(text, true, *remaining);
+                    *remaining = remaining.saturating_sub(clean.chars().count());
+                    paragraph.push_text(&clean, props);
+                }
+                Inline::Bold(children) => {
+                    let mut nested = props.clone();
+                    nested.bold = Some(true);
+                    self.fill_inlines(paragraph, children, &nested, remaining, depth + 1);
+                }
+                Inline::Italic(children) => {
+                    let mut nested = props.clone();
+                    nested.italic = Some(true);
+                    self.fill_inlines(paragraph, children, &nested, remaining, depth + 1);
+                }
+                Inline::Strikethrough(children) => {
+                    let mut nested = props.clone();
+                    nested.strike = Some(true);
+                    self.fill_inlines(paragraph, children, &nested, remaining, depth + 1);
+                }
+                Inline::Code(text) => {
+                    let mut nested = props.clone();
+                    nested.font = Some(DOCX_CODE_FONT.to_string());
+                    nested.shading = Some(DOCX_INLINE_CODE_BG);
+                    let clean = sanitize_text(text, false, *remaining);
+                    *remaining = remaining.saturating_sub(clean.chars().count());
+                    paragraph.push_text(&clean, &nested);
+                }
+                Inline::Link { text, url } => {
+                    let mut nested = props.clone();
+                    if let Some(link) = docx_clean_link(url) {
+                        nested.link = Some(link);
+                        nested.color = Some(TextColor::Rgb(DOCX_LINK_COLOR));
+                        nested.underline = Some(Underline::Single);
+                    }
+                    self.fill_inlines(paragraph, text, &nested, remaining, depth + 1);
+                }
+                Inline::Image { alt, src } => {
+                    if let Some(image) = self.resolve_image(src) {
+                        let (w, h) = docx_image_size(image.width, image.height);
+                        paragraph.push_object(
+                            InlineObject::Image {
+                                media: image.media,
+                                w,
+                                h,
+                                alt: alt.clone(),
+                                float: Default::default(),
+                                crop: [0.0; 4],
+                                fx: Default::default(),
+                                ole: None,
+                            },
+                            props,
+                        );
+                    } else {
+                        let placeholder =
+                            sanitize_text(&image_placeholder(alt), false, (*remaining).min(512));
+                        *remaining = remaining.saturating_sub(placeholder.chars().count());
+                        let mut muted = props.clone();
+                        if muted.color.is_none() {
+                            muted.color = Some(TextColor::Rgb(DOCX_MUTED_COLOR));
+                        }
+                        paragraph.push_text(&placeholder, &muted);
+                    }
+                }
+                Inline::LineBreak => {
+                    if *remaining > 0 {
+                        paragraph.push_text("\n", props);
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn inline_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        properties: ParaProps,
+        base_props: &CharProps,
+    ) -> Paragraph {
+        let mut paragraph = Paragraph::new();
+        paragraph.props = properties;
+        let mut remaining = MAX_TEXT_CHARS;
+        self.fill_inlines(&mut paragraph, inlines, base_props, &mut remaining, 0);
+        paragraph
+    }
+
+    fn heading_paragraph(
+        &mut self,
+        level: u8,
+        inlines: &[Inline],
+        indent: f32,
+        base_props: &CharProps,
+    ) -> Paragraph {
+        let level = level.clamp(1, 6);
+        let style_id = docx_heading_style(level);
+        let mut properties = docx_indent_props(indent);
+        let has_style = self.doc.styles.get(&style_id).is_some();
+        let mut props = base_props.clone();
+        if has_style {
+            properties.style = Some(style_id);
+        } else {
+            props.bold = Some(true);
+            props.size = Some(docx_heading_size(level));
+        }
+        self.inline_paragraph(inlines, properties, &props)
+    }
+
+    fn push_paragraph(&mut self, out: &mut Vec<Arc<WordBlock>>, paragraph: Paragraph) -> bool {
+        if self.paragraph_budget == 0 {
+            return false;
+        }
+        self.paragraph_budget -= 1;
+        out.push(para_block(paragraph));
+        true
+    }
+
+    fn code_block(&mut self, code: &str, indent: f32, out: &mut Vec<Arc<WordBlock>>) {
+        let sanitized = sanitize_code(code, MAX_CODE_CHARS);
+        if sanitized.is_empty() {
+            return;
+        }
+        let props = CharProps {
+            font: Some(DOCX_CODE_FONT.to_string()),
+            size: Some(9.0),
+            color: Some(TextColor::Rgb(DOCX_CODE_COLOR)),
+            ..Default::default()
+        };
+        for (index, line) in sanitized.split('\n').take(MAX_CODE_LINES).enumerate() {
+            let mut paragraph = Paragraph::new();
+            paragraph.props = ParaProps {
+                indent_left: Some(indent + 6.0),
+                space_before: Some(if index == 0 { 4.0 } else { 0.0 }),
+                space_after: Some(0.0),
+                line_spacing: Some(LineSpacing::Multiple(1.0)),
+                shading: Some(DOCX_CODE_BG),
+                ..Default::default()
+            };
+            if !line.is_empty() {
+                paragraph.push_text(line, &props);
+            }
+            if !self.push_paragraph(out, paragraph) {
+                break;
+            }
+        }
+    }
+
+    fn list(
+        &mut self,
+        list: DocxList<'_>,
+        indent: f32,
+        base_props: &CharProps,
+        depth: usize,
+        out: &mut Vec<Arc<WordBlock>>,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        let content_indent = (indent + 20.0).min(DOCX_IMAGE_MAX_WIDTH);
+        let start = list.start.unwrap_or(1);
+        for (index, item) in list.items.iter().enumerate() {
+            if self.block_budget == 0 || self.paragraph_budget == 0 {
+                break;
+            }
+            let marker = if list.ordered {
+                format!("{}. ", start.saturating_add(index as u64))
+            } else {
+                "• ".to_string()
+            };
+            let hanging = (content_indent - indent).max(1.0);
+            let mut remaining_blocks = item.as_slice();
+            if let Some(Block::Paragraph(inlines)) = remaining_blocks.first() {
+                let mut paragraph = Paragraph::new();
+                paragraph.props = ParaProps {
+                    indent_left: Some(content_indent),
+                    indent_first: Some(-hanging),
+                    ..Default::default()
+                };
+                paragraph.push_text(marker.trim_end(), base_props);
+                paragraph.push_text(" ", base_props);
+                let mut remaining =
+                    MAX_TEXT_CHARS.saturating_sub(marker.chars().count().saturating_add(1));
+                self.fill_inlines(&mut paragraph, inlines, base_props, &mut remaining, 0);
+                if !self.push_paragraph(out, paragraph) {
+                    break;
+                }
+                remaining_blocks = &remaining_blocks[1..];
+            } else {
+                let mut paragraph = Paragraph::new();
+                paragraph.props = ParaProps {
+                    indent_left: Some(content_indent),
+                    indent_first: Some(-hanging),
+                    ..Default::default()
+                };
+                paragraph.push_text(marker.trim_end(), base_props);
+                if !self.push_paragraph(out, paragraph) {
+                    break;
+                }
+            }
+            self.convert_blocks(remaining_blocks, content_indent, base_props, depth + 1, out);
+        }
+    }
+
+    fn table_cell(
+        &mut self,
+        inlines: &[Inline],
+        header: bool,
+        props: &CharProps,
+        width: f32,
+    ) -> Cell {
+        let mut cell = Cell::empty();
+        cell.props.width = Some(width);
+        if self.paragraph_budget == 0 {
+            return cell;
+        }
+        self.paragraph_budget -= 1;
+        let mut cell_props = props.clone();
+        if header {
+            cell_props.bold = Some(true);
+        }
+        let mut paragraph = Paragraph::new();
+        let mut remaining = MAX_TEXT_CHARS;
+        self.fill_inlines(&mut paragraph, inlines, &cell_props, &mut remaining, 0);
+        cell.blocks = vec![para_block(paragraph)];
+        cell
+    }
+
+    fn table(
+        &mut self,
+        headers: &[Vec<Inline>],
+        rows: &[Vec<Vec<Inline>>],
+        indent: f32,
+        props: &CharProps,
+    ) -> Option<Table> {
+        let raw_columns = headers
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let columns = raw_columns.min(MAX_TABLE_COLUMNS);
+        if columns == 0 {
+            return None;
+        }
+        let available = (DOCX_IMAGE_MAX_WIDTH - indent).clamp(120.0, DOCX_IMAGE_MAX_WIDTH);
+        let width = (available / columns as f32).max(24.0);
+        let mut word_rows: Vec<Row> = Vec::new();
+        let has_header = headers.iter().take(columns).any(|cell| !cell.is_empty());
+        if has_header && self.paragraph_budget > 0 {
+            let mut cells = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let inlines = headers.get(column).map(Vec::as_slice).unwrap_or(&[]);
+                cells.push(self.table_cell(inlines, true, props, width));
+            }
+            word_rows.push(Row {
+                props: RowProps {
+                    header: true,
+                    ..Default::default()
+                },
+                cells,
+                ..Default::default()
+            });
+        }
+        for row in rows.iter().take(DOCX_MAX_TABLE_ROWS) {
+            if self.paragraph_budget == 0 || self.block_budget == 0 {
+                break;
+            }
+            let mut cells = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let inlines = row.get(column).map(Vec::as_slice).unwrap_or(&[]);
+                cells.push(self.table_cell(inlines, false, props, width));
+            }
+            word_rows.push(Row {
+                cells,
+                ..Default::default()
+            });
+        }
+        if word_rows.is_empty() {
+            return None;
+        }
+        let grid = vec![width; columns];
+        Some(Table {
+            props: TableProps {
+                style: Some("TableGrid".to_string()),
+                indent: (indent > 0.0).then_some(indent),
+                ..Default::default()
+            },
+            grid,
+            rows: word_rows,
+            ..Default::default()
+        })
+    }
+
+    fn resolve_image(&mut self, src: &str) -> Option<DocxImage> {
+        let base_dir = self.base_dir.as_ref()?.clone();
+        let base_canonical = self.base_canonical.as_ref()?.clone();
+        let relative = validate_relative_image_path(src)?;
+        let joined = base_dir.join(&relative);
+        let Ok(canonical) = fs::canonicalize(&joined) else {
+            return None;
+        };
+        let key = canonical.to_string_lossy().into_owned();
+        if let Some(cached) = self.image_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.image_count >= MAX_IMAGES {
+            self.image_cache.insert(key, None);
+            return None;
+        }
+        let resolved = load_docx_image(&base_canonical, &relative, &canonical).map(
+            |(bytes, width, height, ext)| {
+                let media = self.doc.add_media(bytes, ext);
+                self.image_count += 1;
+                DocxImage {
+                    media,
+                    width,
+                    height,
+                }
+            },
+        );
+        self.image_cache.insert(key, resolved.clone());
+        resolved
+    }
+
+    fn image_paragraph(
+        &mut self,
+        alt: &str,
+        src: &str,
+        indent: f32,
+        base_props: &CharProps,
+    ) -> Paragraph {
+        let mut paragraph = Paragraph::new();
+        paragraph.props = docx_indent_props(indent);
+        if let Some(image) = self.resolve_image(src) {
+            let (w, h) = docx_image_size(image.width, image.height);
+            paragraph.push_object(
+                InlineObject::Image {
+                    media: image.media,
+                    w,
+                    h,
+                    alt: alt.to_string(),
+                    float: Default::default(),
+                    crop: [0.0; 4],
+                    fx: Default::default(),
+                    ole: None,
+                },
+                base_props,
+            );
+        } else {
+            let mut props = base_props.clone();
+            if props.color.is_none() {
+                props.color = Some(TextColor::Rgb(DOCX_MUTED_COLOR));
+            }
+            let placeholder = sanitize_text(&image_placeholder(alt), false, MAX_TEXT_CHARS);
+            paragraph.push_text(&placeholder, &props);
+        }
+        paragraph
+    }
+
+    fn thematic_break_paragraph(&self, indent: f32) -> Paragraph {
+        let mut border = Border::single(0.75);
+        border.color = Some(DOCX_RULE_COLOR);
+        border.space = 1.0;
+        let mut paragraph = Paragraph::new();
+        paragraph.props = ParaProps {
+            indent_left: (indent > 0.0).then_some(indent),
+            space_before: Some(6.0),
+            space_after: Some(6.0),
+            borders: Some(Borders {
+                bottom: Some(border),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        paragraph
+    }
+
+    fn convert_blocks(
+        &mut self,
+        blocks: &[Block],
+        indent: f32,
+        base_props: &CharProps,
+        depth: usize,
+        out: &mut Vec<Arc<WordBlock>>,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        let indent = indent.clamp(0.0, (DOCX_IMAGE_MAX_WIDTH - 80.0).max(0.0));
+        for block in blocks {
+            if self.block_budget == 0 || self.paragraph_budget == 0 {
+                break;
+            }
+            self.block_budget -= 1;
+            match block {
+                Block::Heading { level, inlines } => {
+                    let paragraph = self.heading_paragraph(*level, inlines, indent, base_props);
+                    self.push_paragraph(out, paragraph);
+                }
+                Block::Paragraph(inlines) => {
+                    let paragraph =
+                        self.inline_paragraph(inlines, docx_indent_props(indent), base_props);
+                    self.push_paragraph(out, paragraph);
+                }
+                Block::CodeBlock { code, .. } => {
+                    self.code_block(code, indent, out);
+                }
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                } => {
+                    self.list(
+                        DocxList {
+                            ordered: *ordered,
+                            start: *start,
+                            items,
+                        },
+                        indent,
+                        base_props,
+                        depth + 1,
+                        out,
+                    );
+                }
+                Block::BlockQuote(children) => {
+                    let mut quote_props = base_props.clone();
+                    quote_props.italic = Some(true);
+                    if quote_props.color.is_none() {
+                        quote_props.color = Some(TextColor::Rgb(DOCX_QUOTE_COLOR));
+                    }
+                    self.convert_blocks(children, indent + 18.0, &quote_props, depth + 1, out);
+                }
+                Block::Table { headers, rows } => {
+                    if let Some(table) = self.table(headers, rows, indent, base_props) {
+                        out.push(Arc::new(WordBlock::Table(table)));
+                    }
+                }
+                Block::Image { alt, src } => {
+                    let paragraph = self.image_paragraph(alt, src, indent, base_props);
+                    self.push_paragraph(out, paragraph);
+                }
+                Block::ThematicBreak => {
+                    let paragraph = self.thematic_break_paragraph(indent);
+                    self.push_paragraph(out, paragraph);
+                }
+            }
+        }
+    }
+
+    fn convert_blocks_for(&mut self, doc: &Document) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let base_props = CharProps::default();
+        self.convert_blocks(&doc.blocks, 0.0, &base_props, 0, &mut out);
+        self.doc.body = out;
+        self.doc.ensure_nonempty();
+        craft_docx::write(&self.doc).map_err(|err| parse_error(format!("DOCX write failed: {err}")))
+    }
+}
+
+/// Exports a shared-IR document to a DOCX package using `craft-wordmodel` and
+/// `craft-docx`.
+///
+/// Headings use built-in Word heading styles (`Heading1`..`Heading6`), inline
+/// runs map to bold/italic/strikethrough/underline/link character properties,
+/// inline code and code blocks use a monospace font with light shading, lists
+/// are rendered as indented text-prefixed paragraphs (not native Word list
+/// numbering), block quotes are indented italic gray paragraphs, tables use the
+/// built-in `TableGrid` style with a bold header row, and thematic breaks become
+/// bottom-bordered paragraphs. Local relative PNG/JPEG images under `base_dir`
+/// are embedded as Word media (falling back to `[Image: alt]` placeholders when
+/// absent, unsafe, remote, corrupt, or over the same size/pixel caps as PDF
+/// export). When `title` is present it is stored in the document core
+/// properties. No external tools are required; inputs are bounded like PDF
+/// export.
+pub fn document_to_docx(
+    doc: &Document,
+    title: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<Vec<u8>> {
+    DocxBuilder::new(title, base_dir).convert_blocks_for(doc)
 }
