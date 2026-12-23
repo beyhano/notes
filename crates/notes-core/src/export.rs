@@ -1,0 +1,1687 @@
+//! PDF export for the shared document IR.
+//!
+//! Layouts headings, paragraphs, lists, code blocks, quotes, tables, images
+//! (as alt placeholders), and thematic breaks onto A4 pages, then writes a
+//! PDF with subsetted Noto Sans fonts (Regular/Bold/Italic/BoldItalic and
+//! Noto Sans Mono for code) embedded as Type0/Identity-H fonts with ToUnicode
+//! CMaps. No external tools are required.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dictionary};
+use subsetter::GlyphRemapper;
+use ttf_parser::{Face, GlyphId};
+
+use crate::document::{Block, Document, Inline, plain_text};
+use crate::error::{CoreError, Result};
+use crate::pdf_edit::{
+    FontDescriptorMetrics, build_glyph_hex, build_to_unicode_cmap, build_width_array,
+    font_descriptor_metrics, format_pdf_number, map_glyph, pdf_utf16_string,
+};
+
+const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Italic.ttf");
+const FONT_BOLD_ITALIC_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-BoldItalic.ttf");
+const FONT_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf");
+
+const PAGE_WIDTH: f32 = 595.28;
+const PAGE_HEIGHT: f32 = 841.89;
+const MARGIN: f32 = 56.0;
+const CONTENT_WIDTH: f32 = PAGE_WIDTH - 2.0 * MARGIN;
+const CONTENT_BOTTOM: f32 = PAGE_HEIGHT - MARGIN;
+const MAX_PAGES: usize = 2000;
+const MAX_BLOCKS: usize = 100_000;
+const MAX_TEXT_CHARS: usize = 200_000;
+const MAX_CODE_CHARS: usize = 200_000;
+const MAX_CODE_LINES: usize = 5_000;
+const MAX_NESTING_DEPTH: usize = 16;
+const MAX_TABLE_COLUMNS: usize = 12;
+
+const TEXT_COLOR: (f32, f32, f32) = (0.10, 0.10, 0.12);
+const HEADING_COLOR: (f32, f32, f32) = (0.05, 0.07, 0.11);
+const LINK_COLOR: (f32, f32, f32) = (0.05, 0.25, 0.65);
+const MUTED_COLOR: (f32, f32, f32) = (0.42, 0.44, 0.48);
+const CODE_COLOR: (f32, f32, f32) = (0.12, 0.12, 0.16);
+const CODE_BG: (f32, f32, f32) = (0.95, 0.95, 0.96);
+const TABLE_HEADER_BG: (f32, f32, f32) = (0.92, 0.93, 0.96);
+const TABLE_BORDER: (f32, f32, f32) = (0.68, 0.70, 0.74);
+const QUOTE_BAR: (f32, f32, f32) = (0.70, 0.74, 0.80);
+const RULE_COLOR: (f32, f32, f32) = (0.75, 0.76, 0.78);
+
+fn parse_error(message: impl AsRef<str>) -> CoreError {
+    let text = message.as_ref();
+    let mut end = text.len().min(240);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    CoreError::Parse(text[..end].to_string())
+}
+
+fn lopdf_error(error: lopdf::Error) -> CoreError {
+    match error {
+        lopdf::Error::IO(error) => CoreError::Io(error),
+        other => parse_error(format!("PDF error: {other}")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FaceKind {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+    Mono,
+}
+
+impl FaceKind {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Regular => FONT_REGULAR_BYTES,
+            Self::Bold => FONT_BOLD_BYTES,
+            Self::Italic => FONT_ITALIC_BYTES,
+            Self::BoldItalic => FONT_BOLD_ITALIC_BYTES,
+            Self::Mono => FONT_MONO_BYTES,
+        }
+    }
+}
+
+struct ExportFonts {
+    regular: Face<'static>,
+    bold: Face<'static>,
+    italic: Face<'static>,
+    bold_italic: Face<'static>,
+    mono: Face<'static>,
+}
+
+impl ExportFonts {
+    fn new() -> Result<Self> {
+        let parse = |bytes: &'static [u8], name: &str| {
+            Face::parse(bytes, 0)
+                .map_err(|err| parse_error(format!("could not parse {name} font: {err}")))
+        };
+        Ok(Self {
+            regular: parse(FONT_REGULAR_BYTES, "Noto Sans Regular")?,
+            bold: parse(FONT_BOLD_BYTES, "Noto Sans Bold")?,
+            italic: parse(FONT_ITALIC_BYTES, "Noto Sans Italic")?,
+            bold_italic: parse(FONT_BOLD_ITALIC_BYTES, "Noto Sans Bold Italic")?,
+            mono: parse(FONT_MONO_BYTES, "Noto Sans Mono Regular")?,
+        })
+    }
+
+    fn face(&self, kind: FaceKind) -> &Face<'static> {
+        match kind {
+            FaceKind::Regular => &self.regular,
+            FaceKind::Bold => &self.bold,
+            FaceKind::Italic => &self.italic,
+            FaceKind::BoldItalic => &self.bold_italic,
+            FaceKind::Mono => &self.mono,
+        }
+    }
+
+    fn glyph_id(&self, kind: FaceKind, ch: char) -> u16 {
+        let face = self.face(kind);
+        face.glyph_index(ch)
+            .map(|glyph| glyph.0)
+            .unwrap_or_else(|| face.glyph_index('?').map(|glyph| glyph.0).unwrap_or(0))
+    }
+
+    fn char_width(&self, kind: FaceKind, size: f32, ch: char) -> f32 {
+        let face = self.face(kind);
+        let units_per_em = f64::from(face.units_per_em().max(1));
+        let glyph = GlyphId(self.glyph_id(kind, ch));
+        let advance = face
+            .glyph_hor_advance(glyph)
+            .map(f64::from)
+            .unwrap_or(units_per_em * 0.5);
+        ((advance / units_per_em) as f32) * size
+    }
+
+    fn text_width(&self, kind: FaceKind, size: f32, text: &str) -> f32 {
+        text.chars()
+            .map(|ch| {
+                if ch == '\n' || ch == '\r' {
+                    0.0
+                } else {
+                    self.char_width(kind, size, ch)
+                }
+            })
+            .sum()
+    }
+}
+
+#[derive(Clone)]
+struct StyledSpan {
+    text: String,
+    face: FaceKind,
+    size: f32,
+    color: (f32, f32, f32),
+    strike: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+}
+
+enum Piece {
+    Span(StyledSpan, bool),
+    Break,
+}
+
+enum Token {
+    Word(Vec<StyledSpan>),
+    Space(StyledSpan),
+    Break,
+}
+
+fn sanitize_text(text: &str, keep_newlines: bool, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= max_chars {
+            break;
+        }
+        let ch = match ch {
+            '\r' => continue,
+            '\n' if keep_newlines => '\n',
+            '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn sanitize_code(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= max_chars {
+            break;
+        }
+        match ch {
+            '\r' => continue,
+            '\n' => {
+                out.push('\n');
+                count += 1;
+            }
+            '\t' => {
+                for _ in 0..4 {
+                    if count >= max_chars {
+                        break;
+                    }
+                    out.push(' ');
+                    count += 1;
+                }
+            }
+            c if c.is_control() => continue,
+            c => {
+                out.push(c);
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+fn effective_face(style: &InlineStyle) -> FaceKind {
+    if style.code {
+        return FaceKind::Mono;
+    }
+    match (style.bold, style.italic) {
+        (true, true) => FaceKind::BoldItalic,
+        (true, false) => FaceKind::Bold,
+        (false, true) => FaceKind::Italic,
+        (false, false) => FaceKind::Regular,
+    }
+}
+
+fn push_text_pieces(
+    text: &str,
+    style: &InlineStyle,
+    base_size: f32,
+    base_color: (f32, f32, f32),
+    pieces: &mut Vec<Piece>,
+    remaining: &mut usize,
+) {
+    let face = effective_face(style);
+    let size = if style.code {
+        base_size * 0.92
+    } else {
+        base_size
+    };
+    let color = if style.link { LINK_COLOR } else { base_color };
+    let mut chunk = String::new();
+    let mut chunk_space = false;
+    let mut started = false;
+    let push_chunk = |chunk: &mut String, chunk_space: bool, pieces: &mut Vec<Piece>| {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk_space {
+            let already_space = pieces
+                .iter()
+                .next_back()
+                .is_some_and(|piece| matches!(piece, Piece::Span(_, true)));
+            if !already_space {
+                pieces.push(Piece::Span(
+                    StyledSpan {
+                        text: " ".to_string(),
+                        face,
+                        size,
+                        color,
+                        strike: style.strike,
+                    },
+                    true,
+                ));
+            }
+        } else {
+            pieces.push(Piece::Span(
+                StyledSpan {
+                    text: std::mem::take(chunk),
+                    face,
+                    size,
+                    color,
+                    strike: style.strike,
+                },
+                false,
+            ));
+        }
+        chunk.clear();
+    };
+    for ch in text.chars() {
+        if *remaining == 0 {
+            break;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t' {
+            continue;
+        }
+        let is_space = ch.is_whitespace();
+        let normalized = if is_space { ' ' } else { ch };
+        if !started {
+            started = true;
+            chunk_space = is_space;
+            chunk.push(normalized);
+            *remaining -= 1;
+        } else if is_space == chunk_space {
+            chunk.push(normalized);
+            *remaining -= 1;
+        } else {
+            push_chunk(&mut chunk, chunk_space, pieces);
+            chunk_space = is_space;
+            chunk.push(normalized);
+            *remaining -= 1;
+        }
+    }
+    push_chunk(&mut chunk, chunk_space, pieces);
+}
+
+fn collect_pieces(
+    inlines: &[Inline],
+    style: InlineStyle,
+    base_size: f32,
+    base_color: (f32, f32, f32),
+    pieces: &mut Vec<Piece>,
+    remaining: &mut usize,
+) {
+    for inline in inlines {
+        if *remaining == 0 {
+            break;
+        }
+        match inline {
+            Inline::Text(text) => {
+                push_text_pieces(text, &style, base_size, base_color, pieces, remaining)
+            }
+            Inline::Bold(children) => {
+                let mut nested = style;
+                nested.bold = true;
+                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+            }
+            Inline::Italic(children) => {
+                let mut nested = style;
+                nested.italic = true;
+                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+            }
+            Inline::Strikethrough(children) => {
+                let mut nested = style;
+                nested.strike = true;
+                collect_pieces(children, nested, base_size, base_color, pieces, remaining);
+            }
+            Inline::Code(text) => {
+                let mut nested = style;
+                nested.code = true;
+                push_text_pieces(text, &nested, base_size, base_color, pieces, remaining);
+            }
+            Inline::Link { text, .. } => {
+                let mut nested = style;
+                nested.link = true;
+                collect_pieces(text, nested, base_size, base_color, pieces, remaining);
+            }
+            Inline::Image { alt, .. } => {
+                let placeholder = if alt.trim().is_empty() {
+                    "[Image]".to_string()
+                } else {
+                    format!("[Image: {}]", alt.trim())
+                };
+                let mut nested = style;
+                nested.link = false;
+                push_text_pieces(
+                    &placeholder,
+                    &nested,
+                    base_size,
+                    MUTED_COLOR,
+                    pieces,
+                    remaining,
+                );
+            }
+            Inline::LineBreak => pieces.push(Piece::Break),
+        }
+    }
+}
+
+fn pieces_to_tokens(pieces: Vec<Piece>) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::Break => tokens.push(Token::Break),
+            Piece::Span(span, true) => {
+                if !matches!(
+                    tokens.last(),
+                    Some(Token::Space(_)) | None | Some(Token::Break)
+                ) {
+                    tokens.push(Token::Space(span));
+                }
+            }
+            Piece::Span(span, false) => {
+                if let Some(Token::Word(segments)) = tokens.last_mut() {
+                    if let Some(last) = segments.last_mut()
+                        && last.face == span.face
+                        && last.size == span.size
+                        && last.color == span.color
+                        && last.strike == span.strike
+                    {
+                        last.text.push_str(&span.text);
+                    } else {
+                        segments.push(span);
+                    }
+                } else {
+                    tokens.push(Token::Word(vec![span]));
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn merge_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
+    let mut out: Vec<StyledSpan> = Vec::new();
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.face == span.face
+            && last.size == span.size
+            && last.color == span.color
+            && last.strike == span.strike
+        {
+            last.text.push_str(&span.text);
+        } else {
+            out.push(span);
+        }
+    }
+    out
+}
+
+fn append_char_to_line(line: &mut Vec<StyledSpan>, template: &StyledSpan, ch: char) {
+    if let Some(last) = line.last_mut()
+        && last.face == template.face
+        && last.size == template.size
+        && last.color == template.color
+        && last.strike == template.strike
+    {
+        last.text.push(ch);
+    } else {
+        line.push(StyledSpan {
+            text: ch.to_string(),
+            face: template.face,
+            size: template.size,
+            color: template.color,
+            strike: template.strike,
+        });
+    }
+}
+
+fn flush_line(line: &mut Vec<StyledSpan>, line_width: &mut f32, lines: &mut Vec<Vec<StyledSpan>>) {
+    lines.push(merge_spans(std::mem::take(line)));
+    *line_width = 0.0;
+}
+
+fn wrap_long_word(
+    segments: Vec<StyledSpan>,
+    max_width: f32,
+    fonts: &ExportFonts,
+    lines: &mut Vec<Vec<StyledSpan>>,
+    line: &mut Vec<StyledSpan>,
+    line_width: &mut f32,
+) {
+    for segment in segments {
+        for ch in segment.text.chars() {
+            let width = fonts.char_width(segment.face, segment.size, ch);
+            if !line.is_empty() && *line_width + width > max_width {
+                flush_line(line, line_width, lines);
+            }
+            append_char_to_line(line, &segment, ch);
+            *line_width += width;
+        }
+    }
+}
+
+fn layout_inline_lines(
+    inlines: &[Inline],
+    base_size: f32,
+    bold: bool,
+    max_width: f32,
+    base_color: (f32, f32, f32),
+    fonts: &ExportFonts,
+    remaining: &mut usize,
+) -> Vec<Vec<StyledSpan>> {
+    let style = InlineStyle {
+        bold,
+        ..Default::default()
+    };
+    let mut pieces = Vec::new();
+    collect_pieces(
+        inlines,
+        style,
+        base_size,
+        base_color,
+        &mut pieces,
+        remaining,
+    );
+    let tokens = pieces_to_tokens(pieces);
+    let max_width = max_width.max(12.0);
+    let mut lines: Vec<Vec<StyledSpan>> = Vec::new();
+    let mut line: Vec<StyledSpan> = Vec::new();
+    let mut line_width = 0.0f32;
+    let mut pending_space: Option<StyledSpan> = None;
+
+    for token in tokens {
+        match token {
+            Token::Break => {
+                flush_line(&mut line, &mut line_width, &mut lines);
+                pending_space = None;
+            }
+            Token::Space(span) => {
+                if !line.is_empty() {
+                    pending_space = Some(span);
+                }
+            }
+            Token::Word(segments) => {
+                let word_width: f32 = segments
+                    .iter()
+                    .map(|span| fonts.text_width(span.face, span.size, &span.text))
+                    .sum();
+                let space_width = pending_space
+                    .as_ref()
+                    .map(|span| fonts.text_width(span.face, span.size, " "))
+                    .unwrap_or(0.0);
+                if !line.is_empty() && line_width + space_width + word_width > max_width {
+                    flush_line(&mut line, &mut line_width, &mut lines);
+                    pending_space = None;
+                }
+                if word_width > max_width {
+                    if !line.is_empty() {
+                        flush_line(&mut line, &mut line_width, &mut lines);
+                    }
+                    wrap_long_word(
+                        segments,
+                        max_width,
+                        fonts,
+                        &mut lines,
+                        &mut line,
+                        &mut line_width,
+                    );
+                    pending_space = None;
+                } else {
+                    if !line.is_empty()
+                        && let Some(space) = pending_space.take()
+                    {
+                        line_width += fonts.text_width(space.face, space.size, " ");
+                        line.push(space);
+                    } else {
+                        pending_space = None;
+                    }
+                    line_width += word_width;
+                    line.extend(segments);
+                }
+            }
+        }
+    }
+    if !line.is_empty() {
+        flush_line(&mut line, &mut line_width, &mut lines);
+    }
+    lines
+}
+
+enum Op {
+    Text {
+        x: f32,
+        baseline: f32,
+        text: String,
+        face: FaceKind,
+        size: f32,
+        color: (f32, f32, f32),
+        strike: bool,
+    },
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: Option<(f32, f32, f32)>,
+        stroke: Option<((f32, f32, f32), f32)>,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: (f32, f32, f32),
+        width: f32,
+    },
+}
+
+struct LayoutBuilder<'a> {
+    fonts: &'a ExportFonts,
+    pages: Vec<Vec<Op>>,
+    y: f32,
+    block_budget: usize,
+    page_limit_hit: bool,
+    quote_bars: Vec<f32>,
+}
+
+impl<'a> LayoutBuilder<'a> {
+    fn new(fonts: &'a ExportFonts) -> Self {
+        Self {
+            fonts,
+            pages: vec![Vec::new()],
+            y: MARGIN,
+            block_budget: MAX_BLOCKS,
+            page_limit_hit: false,
+            quote_bars: Vec::new(),
+        }
+    }
+
+    fn new_page(&mut self) {
+        if self.pages.len() >= MAX_PAGES {
+            self.page_limit_hit = true;
+            return;
+        }
+        self.pages.push(Vec::new());
+        self.y = MARGIN;
+    }
+
+    fn ensure_space(&mut self, height: f32) {
+        if self.page_limit_hit {
+            return;
+        }
+        if self.y + height > CONTENT_BOTTOM && self.y > MARGIN + 0.01 {
+            self.new_page();
+        }
+    }
+
+    fn draw_quote_bars(&mut self, y: f32, height: f32) {
+        let bars = self.quote_bars.clone();
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        for x in bars {
+            page.push(Op::Rect {
+                x,
+                y,
+                w: 2.5,
+                h: height,
+                fill: Some(QUOTE_BAR),
+                stroke: None,
+            });
+        }
+    }
+
+    fn emit_span_at(&mut self, span: &StyledSpan, x: f32, baseline: f32) -> f32 {
+        if span.text.is_empty() {
+            return 0.0;
+        }
+        let width = self.fonts.text_width(span.face, span.size, &span.text);
+        if let Some(page) = self.pages.last_mut() {
+            page.push(Op::Text {
+                x,
+                baseline,
+                text: span.text.clone(),
+                face: span.face,
+                size: span.size,
+                color: span.color,
+                strike: span.strike,
+            });
+        }
+        width
+    }
+
+    fn emit_spans_at(&mut self, spans: &[StyledSpan], x: f32, baseline: f32) -> f32 {
+        let mut cursor = x;
+        for span in spans {
+            cursor += self.emit_span_at(span, cursor, baseline);
+        }
+        cursor - x
+    }
+
+    fn emit_line(&mut self, spans: &[StyledSpan], x: f32, line_height: f32) -> f32 {
+        self.draw_quote_bars(self.y, line_height);
+        let baseline = self.y + line_height * 0.80;
+        self.emit_spans_at(spans, x, baseline)
+    }
+
+    fn layout_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        indent: f32,
+        base_size: f32,
+        line_height: f32,
+        base_color: (f32, f32, f32),
+        bold: bool,
+    ) {
+        let max_width = (CONTENT_WIDTH - indent).max(20.0);
+        let mut remaining = MAX_TEXT_CHARS;
+        let lines = layout_inline_lines(
+            inlines,
+            base_size,
+            bold,
+            max_width,
+            base_color,
+            self.fonts,
+            &mut remaining,
+        );
+        if lines.is_empty() {
+            return;
+        }
+        for line in &lines {
+            if self.page_limit_hit {
+                break;
+            }
+            self.ensure_space(line_height);
+            if self.page_limit_hit {
+                break;
+            }
+            self.emit_line(line, MARGIN + indent, line_height);
+            self.y += line_height;
+        }
+    }
+
+    fn layout_heading(&mut self, level: u8, inlines: &[Inline], indent: f32) {
+        let level = level.clamp(1, 6);
+        let sizes = [22.0f32, 18.0, 15.0, 13.0, 12.0, 11.0];
+        let size = sizes[usize::from(level - 1)];
+        let line_height = size * 1.25;
+        let spacing_before = match level {
+            1 => 12.0,
+            2 => 10.0,
+            3 => 8.0,
+            _ => 6.0,
+        };
+        let spacing_after = 5.0;
+        let max_width = (CONTENT_WIDTH - indent).max(20.0);
+        let mut remaining = MAX_TEXT_CHARS;
+        let lines = layout_inline_lines(
+            inlines,
+            size,
+            true,
+            max_width,
+            HEADING_COLOR,
+            self.fonts,
+            &mut remaining,
+        );
+        if lines.is_empty() {
+            return;
+        }
+        if self.y > MARGIN + 0.01 {
+            self.ensure_space(spacing_before + line_height);
+            self.y += spacing_before;
+        } else {
+            self.ensure_space(line_height);
+        }
+        for line in &lines {
+            if self.page_limit_hit {
+                break;
+            }
+            self.ensure_space(line_height);
+            if self.page_limit_hit {
+                break;
+            }
+            self.emit_line(line, MARGIN + indent, line_height);
+            self.y += line_height;
+        }
+        self.y += spacing_after;
+    }
+
+    fn layout_code_block(&mut self, lang: Option<&str>, code: &str, indent: f32) {
+        let sanitized = sanitize_code(code, MAX_CODE_CHARS);
+        if sanitized.trim().is_empty() && sanitized.is_empty() {
+            return;
+        }
+        let face = FaceKind::Mono;
+        let size = 9.0f32;
+        let line_height = 12.5f32;
+        let pad = 6.0f32;
+        let max_width = (CONTENT_WIDTH - indent - 2.0 * pad).max(24.0);
+        let mut lines: Vec<String> = Vec::new();
+        for raw_line in sanitized.split('\n').take(MAX_CODE_LINES) {
+            if raw_line.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut current = String::new();
+            let mut current_width = 0.0f32;
+            for ch in raw_line.chars() {
+                let width = self.fonts.char_width(face, size, ch);
+                if !current.is_empty() && current_width + width > max_width {
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0.0;
+                }
+                current.push(ch);
+                current_width += width;
+            }
+            if !current.is_empty() {
+                lines.push(current);
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        if self.y > MARGIN + 0.01 {
+            self.y += 4.0;
+        }
+        for line in &lines {
+            if self.page_limit_hit {
+                break;
+            }
+            self.ensure_space(line_height);
+            if self.page_limit_hit {
+                break;
+            }
+            self.draw_quote_bars(self.y, line_height);
+            if let Some(page) = self.pages.last_mut() {
+                page.push(Op::Rect {
+                    x: MARGIN + indent,
+                    y: self.y,
+                    w: CONTENT_WIDTH - indent,
+                    h: line_height,
+                    fill: Some(CODE_BG),
+                    stroke: None,
+                });
+            }
+            if !line.is_empty() {
+                let baseline = self.y + line_height * 0.78;
+                let span = StyledSpan {
+                    text: line.clone(),
+                    face,
+                    size,
+                    color: CODE_COLOR,
+                    strike: false,
+                };
+                self.emit_span_at(&span, MARGIN + indent + pad, baseline);
+            }
+            self.y += line_height;
+        }
+        self.y += 4.0;
+        let _ = lang;
+    }
+
+    fn layout_list(
+        &mut self,
+        ordered: bool,
+        start: Option<u64>,
+        items: &[Vec<Block>],
+        indent: f32,
+        depth: usize,
+    ) {
+        let base_size = 10.5f32;
+        let line_height = 15.0f32;
+        let marker_face = FaceKind::Regular;
+        for (index, item) in items.iter().enumerate() {
+            if self.block_budget == 0 || self.page_limit_hit {
+                break;
+            }
+            let marker = if ordered {
+                format!("{}.", start.unwrap_or(1).saturating_add(index as u64))
+            } else {
+                "•".to_string()
+            };
+            let marker_width = self.fonts.text_width(marker_face, base_size, &marker);
+            let content_indent =
+                (indent + marker_width + 6.0).min((CONTENT_WIDTH - 60.0).max(indent + 12.0));
+            let first_paragraph = item.first().and_then(|block| match block {
+                Block::Paragraph(inlines) => Some(inlines),
+                _ => None,
+            });
+            if let Some(inlines) = first_paragraph {
+                let max_width = (CONTENT_WIDTH - content_indent).max(20.0);
+                let mut remaining = MAX_TEXT_CHARS;
+                let lines = layout_inline_lines(
+                    inlines,
+                    base_size,
+                    false,
+                    max_width,
+                    TEXT_COLOR,
+                    self.fonts,
+                    &mut remaining,
+                );
+                if !lines.is_empty() {
+                    for (line_index, line) in lines.iter().enumerate() {
+                        if self.page_limit_hit {
+                            break;
+                        }
+                        self.ensure_space(line_height);
+                        if self.page_limit_hit {
+                            break;
+                        }
+                        self.draw_quote_bars(self.y, line_height);
+                        let baseline = self.y + line_height * 0.80;
+                        if line_index == 0 {
+                            let marker_span = StyledSpan {
+                                text: marker.clone(),
+                                face: marker_face,
+                                size: base_size,
+                                color: TEXT_COLOR,
+                                strike: false,
+                            };
+                            self.emit_span_at(&marker_span, MARGIN + indent, baseline);
+                        }
+                        self.emit_spans_at(line, MARGIN + content_indent, baseline);
+                        self.y += line_height;
+                    }
+                    if item.len() > 1 {
+                        self.layout_blocks(&item[1..], content_indent, depth + 1);
+                    }
+                } else if item.len() > 1 {
+                    self.layout_blocks(&item[1..], content_indent, depth + 1);
+                }
+            } else {
+                self.ensure_space(line_height);
+                if !self.page_limit_hit {
+                    self.draw_quote_bars(self.y, line_height);
+                    let baseline = self.y + line_height * 0.80;
+                    let marker_span = StyledSpan {
+                        text: marker,
+                        face: marker_face,
+                        size: base_size,
+                        color: TEXT_COLOR,
+                        strike: false,
+                    };
+                    self.emit_span_at(&marker_span, MARGIN + indent, baseline);
+                    self.y += line_height;
+                }
+                self.layout_blocks(item, content_indent, depth + 1);
+            }
+            self.y += 2.0;
+        }
+        self.y += 2.0;
+    }
+
+    fn table_column_widths(
+        &self,
+        headers: &[Vec<Inline>],
+        rows: &[Vec<Vec<Inline>>],
+        columns: usize,
+        available: f32,
+        has_header: bool,
+    ) -> Vec<f32> {
+        let pad = 4.0f32;
+        let min_col = 32.0f32;
+        let mut desired = Vec::with_capacity(columns);
+        for column in 0..columns {
+            let mut max_width = 0.0f32;
+            if has_header && let Some(cell) = headers.get(column) {
+                let text = sanitize_text(&plain_text(cell), false, MAX_TEXT_CHARS);
+                max_width = max_width.max(self.fonts.text_width(FaceKind::Bold, 9.0, &text));
+            }
+            for row in rows {
+                if let Some(cell) = row.get(column) {
+                    let text = sanitize_text(&plain_text(cell), false, MAX_TEXT_CHARS);
+                    max_width = max_width.max(self.fonts.text_width(FaceKind::Regular, 9.0, &text));
+                }
+            }
+            desired.push((max_width + 2.0 * pad).clamp(min_col, available.max(min_col)));
+        }
+        let total: f32 = desired.iter().sum();
+        if total <= available {
+            let extra = available - total;
+            let sum = desired.iter().sum::<f32>().max(1.0);
+            desired
+                .iter()
+                .map(|width| width + extra * (*width / sum))
+                .collect()
+        } else {
+            let base_total = min_col * columns as f32;
+            let remaining = (available - base_total).max(0.0);
+            let weights: Vec<f32> = desired
+                .iter()
+                .map(|width| (width - min_col).max(0.0))
+                .collect();
+            let weight_sum: f32 = weights.iter().sum();
+            if weight_sum <= 0.0 {
+                vec![available / columns as f32; columns]
+            } else {
+                weights
+                    .iter()
+                    .map(|weight| min_col + remaining * (*weight / weight_sum))
+                    .collect()
+            }
+        }
+    }
+
+    fn table_row_lines(
+        &self,
+        cells: &[&[Inline]],
+        widths: &[f32],
+        header: bool,
+    ) -> Vec<Vec<Vec<StyledSpan>>> {
+        let pad_h = 4.0f32;
+        cells
+            .iter()
+            .enumerate()
+            .map(|(column, inlines)| {
+                let width = widths.get(column).copied().unwrap_or(32.0);
+                let max_width = (width - 2.0 * pad_h).max(10.0);
+                let mut remaining = MAX_TEXT_CHARS;
+                layout_inline_lines(
+                    inlines,
+                    9.0,
+                    header,
+                    max_width,
+                    TEXT_COLOR,
+                    self.fonts,
+                    &mut remaining,
+                )
+            })
+            .collect()
+    }
+
+    fn emit_table_row(
+        &mut self,
+        cell_lines: &[Vec<Vec<StyledSpan>>],
+        widths: &[f32],
+        header: bool,
+        indent: f32,
+    ) {
+        let total_lines = cell_lines.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let line_height = 12.0f32;
+        let pad_v = 4.0f32;
+        let pad_h = 4.0f32;
+        let mut start = 0usize;
+        while start < total_lines {
+            if self.page_limit_hit {
+                return;
+            }
+            let available = (CONTENT_BOTTOM - self.y).max(0.0);
+            let fit_lines = ((available - 2.0 * pad_v) / line_height).floor() as usize;
+            if fit_lines == 0 {
+                if self.y > MARGIN + 0.01 {
+                    self.new_page();
+                    continue;
+                } else {
+                    // Page too short for even one line; draw one anyway.
+                }
+            }
+            let segment_lines = if fit_lines == 0 {
+                1
+            } else {
+                (total_lines - start).min(fit_lines)
+            };
+            let end = start + segment_lines;
+            let height = segment_lines as f32 * line_height + 2.0 * pad_v;
+            let row_x = MARGIN + indent;
+            let total_width: f32 = widths.iter().sum();
+            let row_y = self.y;
+            self.draw_quote_bars(row_y, height);
+            if let Some(page) = self.pages.last_mut() {
+                if header {
+                    page.push(Op::Rect {
+                        x: row_x,
+                        y: row_y,
+                        w: total_width,
+                        h: height,
+                        fill: Some(TABLE_HEADER_BG),
+                        stroke: None,
+                    });
+                }
+                page.push(Op::Line {
+                    x1: row_x,
+                    y1: row_y,
+                    x2: row_x + total_width,
+                    y2: row_y,
+                    color: TABLE_BORDER,
+                    width: 0.5,
+                });
+                page.push(Op::Line {
+                    x1: row_x,
+                    y1: row_y + height,
+                    x2: row_x + total_width,
+                    y2: row_y + height,
+                    color: TABLE_BORDER,
+                    width: 0.5,
+                });
+            }
+            let mut x_cursor = row_x;
+            for (column, width) in widths.iter().enumerate() {
+                if let Some(page) = self.pages.last_mut() {
+                    page.push(Op::Line {
+                        x1: x_cursor,
+                        y1: row_y,
+                        x2: x_cursor,
+                        y2: row_y + height,
+                        color: TABLE_BORDER,
+                        width: 0.5,
+                    });
+                }
+                if column + 1 == widths.len()
+                    && let Some(page) = self.pages.last_mut()
+                {
+                    page.push(Op::Line {
+                        x1: x_cursor + width,
+                        y1: row_y,
+                        x2: x_cursor + width,
+                        y2: row_y + height,
+                        color: TABLE_BORDER,
+                        width: 0.5,
+                    });
+                }
+                if let Some(cell) = cell_lines.get(column) {
+                    for line_offset in 0..segment_lines {
+                        if let Some(spans) = cell.get(start + line_offset) {
+                            let baseline = row_y + pad_v + (line_offset as f32 + 1.0) * line_height
+                                - line_height * 0.20;
+                            self.emit_spans_at(spans, x_cursor + pad_h, baseline);
+                        }
+                    }
+                }
+                x_cursor += width;
+            }
+            self.y = row_y + height;
+            start = end;
+            if start < total_lines {
+                self.new_page();
+            }
+        }
+    }
+
+    fn layout_table(&mut self, headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>], indent: f32) {
+        let available = (CONTENT_WIDTH - indent).max(40.0);
+        let mut columns = headers
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let width_cap = ((available / 32.0).floor() as usize).max(1);
+        columns = columns.min(MAX_TABLE_COLUMNS).min(width_cap);
+        if columns == 0 {
+            return;
+        }
+        let has_header = headers.iter().take(columns).any(|cell| !cell.is_empty());
+        let widths = self.table_column_widths(headers, rows, columns, available, has_header);
+        let header_cells: Vec<&[Inline]> = (0..columns)
+            .map(|column| headers.get(column).map(Vec::as_slice).unwrap_or(&[][..]))
+            .collect();
+        let header_lines = if has_header {
+            Some(self.table_row_lines(&header_cells, &widths, true))
+        } else {
+            None
+        };
+        if self.y > MARGIN + 0.01 {
+            self.y += 4.0;
+        }
+        if let Some(header_lines) = &header_lines {
+            let header_height =
+                (header_lines.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32) * 12.0 + 8.0;
+            self.ensure_space(header_height.min(120.0));
+            if self.page_limit_hit {
+                return;
+            }
+            self.emit_table_row(header_lines, &widths, true, indent);
+        }
+        for row in rows {
+            if self.page_limit_hit {
+                break;
+            }
+            let cells: Vec<&[Inline]> = (0..columns)
+                .map(|column| row.get(column).map(Vec::as_slice).unwrap_or(&[][..]))
+                .collect();
+            let lines = self.table_row_lines(&cells, &widths, false);
+            let row_height =
+                (lines.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32) * 12.0 + 8.0;
+            if self.y + row_height > CONTENT_BOTTOM && self.y > MARGIN + 0.01 {
+                self.new_page();
+                if self.page_limit_hit {
+                    break;
+                }
+                if let Some(header_lines) = &header_lines {
+                    self.emit_table_row(header_lines, &widths, true, indent);
+                }
+            }
+            self.emit_table_row(&lines, &widths, false, indent);
+        }
+        self.y += 6.0;
+    }
+
+    fn layout_image(&mut self, alt: &str, indent: f32) {
+        let label = if alt.trim().is_empty() {
+            "[Image]".to_string()
+        } else {
+            format!("[Image: {}]", alt.trim())
+        };
+        let inlines = vec![Inline::Text(label)];
+        self.layout_paragraph(&inlines, indent, 10.0, 14.0, MUTED_COLOR, false);
+    }
+
+    fn layout_thematic_break(&mut self, indent: f32) {
+        self.ensure_space(17.0);
+        if self.page_limit_hit {
+            return;
+        }
+        self.y += 8.0;
+        if let Some(page) = self.pages.last_mut() {
+            page.push(Op::Line {
+                x1: MARGIN + indent,
+                y1: self.y,
+                x2: PAGE_WIDTH - MARGIN,
+                y2: self.y,
+                color: RULE_COLOR,
+                width: 0.8,
+            });
+        }
+        self.y += 9.0;
+    }
+
+    fn layout_blocks(&mut self, blocks: &[Block], indent: f32, depth: usize) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        let indent = indent.clamp(0.0, (CONTENT_WIDTH - 80.0).max(0.0));
+        for block in blocks {
+            if self.block_budget == 0 || self.page_limit_hit {
+                break;
+            }
+            self.block_budget -= 1;
+            match block {
+                Block::Heading { level, inlines } => {
+                    self.layout_heading(*level, inlines, indent);
+                    self.y += 2.0;
+                }
+                Block::Paragraph(inlines) => {
+                    self.layout_paragraph(inlines, indent, 10.5, 15.0, TEXT_COLOR, false);
+                    self.y += 6.0;
+                }
+                Block::CodeBlock { lang, code } => {
+                    self.layout_code_block(lang.as_deref(), code, indent);
+                }
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                } => {
+                    self.layout_list(*ordered, *start, items, indent, depth + 1);
+                }
+                Block::BlockQuote(blocks) => {
+                    if self.y > MARGIN + 0.01 {
+                        self.y += 4.0;
+                    }
+                    let bar_x = MARGIN + indent + 2.0;
+                    self.quote_bars.push(bar_x);
+                    self.layout_blocks(blocks, indent + 14.0, depth + 1);
+                    self.quote_bars.pop();
+                    self.y += 4.0;
+                }
+                Block::Table { headers, rows } => {
+                    self.layout_table(headers, rows, indent);
+                }
+                Block::Image { alt, .. } => {
+                    self.layout_image(alt, indent);
+                    self.y += 4.0;
+                }
+                Block::ThematicBreak => {
+                    self.layout_thematic_break(indent);
+                }
+            }
+        }
+    }
+}
+
+struct EmbeddedFaceInfo {
+    resource_name: String,
+    remapped: bool,
+    remapper: GlyphRemapper,
+}
+
+struct PdfFonts {
+    infos: BTreeMap<FaceKind, EmbeddedFaceInfo>,
+    resources_id: ObjectId,
+}
+
+fn collect_used_glyphs(
+    pages: &[Vec<Op>],
+    fonts: &ExportFonts,
+) -> BTreeMap<FaceKind, BTreeMap<u16, char>> {
+    let mut used: BTreeMap<FaceKind, BTreeMap<u16, char>> = BTreeMap::new();
+    for page in pages {
+        for op in page {
+            if let Op::Text { text, face, .. } = op {
+                let map = used.entry(*face).or_default();
+                let font = fonts.face(*face);
+                for ch in text.chars() {
+                    let glyph = fonts.glyph_id(*face, ch);
+                    let mapped = if font.glyph_index(ch).is_some() {
+                        ch
+                    } else {
+                        '?'
+                    };
+                    map.entry(glyph).or_insert(mapped);
+                }
+            }
+        }
+    }
+    used
+}
+
+fn build_pdf_fonts(
+    doc: &mut LopdfDocument,
+    fonts: &ExportFonts,
+    used: &BTreeMap<FaceKind, BTreeMap<u16, char>>,
+) -> Result<PdfFonts> {
+    let mut font_dict = Dictionary::new();
+    let mut infos = BTreeMap::new();
+    for (index, (kind, used_glyphs)) in used.iter().enumerate() {
+        let face_bytes = kind.bytes();
+        let original = fonts.face(*kind);
+        let fallback_glyph = original.glyph_index('?').map(|glyph| glyph.0);
+        let mut remapper = GlyphRemapper::new();
+        remapper.remap(0);
+        if let Some(fallback) = fallback_glyph {
+            remapper.remap(fallback);
+        }
+        for old_gid in used_glyphs.keys() {
+            remapper.remap(*old_gid);
+        }
+        let (font_data, remapped) = match subsetter::subset(face_bytes, 0, &remapper) {
+            Ok(bytes) if Face::parse(&bytes, 0).is_ok() => (bytes, true),
+            _ => (face_bytes.to_vec(), false),
+        };
+        let used_new_glyphs: BTreeMap<u16, char> = used_glyphs
+            .iter()
+            .map(|(old_gid, ch)| (map_glyph(remapped, &remapper, *old_gid), *ch))
+            .collect();
+        let preferred_face = Face::parse(&font_data, 0).ok();
+        let metrics = match preferred_face.as_ref() {
+            Some(preferred) => font_descriptor_metrics(preferred, original),
+            None => font_descriptor_metrics(original, original),
+        };
+        let post_script_name = metrics.post_script_name.clone();
+        let descriptor_id = build_descriptor(doc, &metrics, &font_data)?;
+        let cid_id = build_cid_font(
+            doc,
+            original,
+            used_glyphs,
+            remapped,
+            &remapper,
+            descriptor_id,
+            &post_script_name,
+        )?;
+        let cmap_entries: Vec<(u16, char)> = used_new_glyphs
+            .iter()
+            .map(|(glyph, ch)| (*glyph, *ch))
+            .collect();
+        let cmap = build_to_unicode_cmap(&cmap_entries);
+        let cmap_id = doc
+            .try_add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                cmap.into_bytes(),
+            )))
+            .map_err(lopdf_error)?;
+        let mut type0 = Dictionary::new();
+        type0.set("Type", Object::Name(b"Font".to_vec()));
+        type0.set("Subtype", Object::Name(b"Type0".to_vec()));
+        type0.set("BaseFont", Object::Name(post_script_name.into_bytes()));
+        type0.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+        type0.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        type0.set("ToUnicode", Object::Reference(cmap_id));
+        let type0_id = doc
+            .try_add_object(Object::Dictionary(type0))
+            .map_err(lopdf_error)?;
+        let resource_name = format!("F{index}");
+        font_dict.set(resource_name.as_str(), Object::Reference(type0_id));
+        infos.insert(
+            *kind,
+            EmbeddedFaceInfo {
+                resource_name,
+                remapped,
+                remapper,
+            },
+        );
+    }
+    let mut resources = Dictionary::new();
+    resources.set("Font", Object::Dictionary(font_dict));
+    resources.set(
+        "ProcSet",
+        Object::Array(vec![
+            Object::Name(b"PDF".to_vec()),
+            Object::Name(b"Text".to_vec()),
+        ]),
+    );
+    let resources_id = doc
+        .try_add_object(Object::Dictionary(resources))
+        .map_err(lopdf_error)?;
+    Ok(PdfFonts {
+        infos,
+        resources_id,
+    })
+}
+
+fn build_descriptor(
+    doc: &mut LopdfDocument,
+    metrics: &FontDescriptorMetrics,
+    font_data: &[u8],
+) -> Result<ObjectId> {
+    let mut stream_dict = Dictionary::new();
+    stream_dict.set("Length1", Object::Integer(font_data.len() as i64));
+    let stream = Stream::new(stream_dict, font_data.to_vec()).with_compression(false);
+    let font_file_id = doc
+        .try_add_object(Object::Stream(stream))
+        .map_err(lopdf_error)?;
+    let mut descriptor = Dictionary::new();
+    descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+    descriptor.set(
+        "FontName",
+        Object::Name(metrics.post_script_name.as_bytes().to_vec()),
+    );
+    descriptor.set("Flags", Object::Integer(32));
+    descriptor.set(
+        "FontBBox",
+        Object::Array(
+            metrics
+                .bbox
+                .iter()
+                .map(|value| Object::Integer(*value))
+                .collect(),
+        ),
+    );
+    descriptor.set("ItalicAngle", Object::Integer(0));
+    descriptor.set("Ascent", Object::Integer(metrics.ascent));
+    descriptor.set("Descent", Object::Integer(metrics.descent));
+    descriptor.set("CapHeight", Object::Integer(metrics.cap_height));
+    descriptor.set("StemV", Object::Integer(80));
+    descriptor.set("FontFile2", Object::Reference(font_file_id));
+    doc.try_add_object(Object::Dictionary(descriptor))
+        .map_err(lopdf_error)
+}
+
+fn build_cid_font(
+    doc: &mut LopdfDocument,
+    face: &Face<'_>,
+    used_old_glyphs: &BTreeMap<u16, char>,
+    remapped: bool,
+    remapper: &GlyphRemapper,
+    descriptor_id: ObjectId,
+    post_script_name: &str,
+) -> Result<ObjectId> {
+    let units_per_em = face.units_per_em();
+    if units_per_em == 0 {
+        return Err(parse_error("embedded font has zero units per em"));
+    }
+    let scale = 1000.0 / f64::from(units_per_em);
+    let mut widths: Vec<(u16, i64)> = used_old_glyphs
+        .keys()
+        .map(|old_gid| {
+            let advance = face
+                .glyph_hor_advance(GlyphId(*old_gid))
+                .map(f64::from)
+                .unwrap_or(f64::from(units_per_em));
+            (
+                map_glyph(remapped, remapper, *old_gid),
+                (advance * scale).round() as i64,
+            )
+        })
+        .collect();
+    widths.sort_by_key(|(glyph, _)| *glyph);
+    widths.dedup_by_key(|(glyph, _)| *glyph);
+    let mut cid_system = Dictionary::new();
+    cid_system.set("Registry", Object::string_literal("Adobe"));
+    cid_system.set("Ordering", Object::string_literal("Identity"));
+    cid_system.set("Supplement", Object::Integer(0));
+    let mut cid = Dictionary::new();
+    cid.set("Type", Object::Name(b"Font".to_vec()));
+    cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+    cid.set(
+        "BaseFont",
+        Object::Name(post_script_name.as_bytes().to_vec()),
+    );
+    cid.set("CIDSystemInfo", Object::Dictionary(cid_system));
+    cid.set("FontDescriptor", Object::Reference(descriptor_id));
+    cid.set("DW", Object::Integer(1000));
+    cid.set("W", build_width_array(&widths));
+    cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec()));
+    doc.try_add_object(Object::Dictionary(cid))
+        .map_err(lopdf_error)
+}
+
+fn write_color(out: &mut String, color: (f32, f32, f32)) {
+    let _ = write!(
+        out,
+        "{} {} {}",
+        format_pdf_number(color.0),
+        format_pdf_number(color.1),
+        format_pdf_number(color.2)
+    );
+}
+
+fn build_page_content(ops: &[Op], pdf_fonts: &PdfFonts, fonts: &ExportFonts) -> Result<Vec<u8>> {
+    let mut out = String::new();
+    for op in ops {
+        match op {
+            Op::Text {
+                x,
+                baseline,
+                text,
+                face,
+                size,
+                color,
+                strike,
+            } => {
+                let Some(info) = pdf_fonts.infos.get(face) else {
+                    continue;
+                };
+                let mut glyphs = Vec::with_capacity(text.chars().count());
+                for ch in text.chars() {
+                    let old = fonts.glyph_id(*face, ch);
+                    glyphs.push(map_glyph(info.remapped, &info.remapper, old));
+                }
+                if glyphs.is_empty() {
+                    continue;
+                }
+                let hex = build_glyph_hex(&glyphs);
+                let y = PAGE_HEIGHT - *baseline;
+                out.push_str("q ");
+                write_color(&mut out, *color);
+                let _ = writeln!(
+                    out,
+                    " rg BT /{} {} Tf 1 0 0 1 {} {} Tm <{}> Tj ET Q",
+                    info.resource_name,
+                    format_pdf_number(*size),
+                    format_pdf_number(*x),
+                    format_pdf_number(y),
+                    hex
+                );
+                if *strike {
+                    let line_y = PAGE_HEIGHT - (*baseline - *size * 0.30);
+                    out.push_str("q ");
+                    write_color(
+                        &mut out,
+                        (
+                            color.0 * 0.8 + 0.1,
+                            color.1 * 0.8 + 0.1,
+                            color.2 * 0.8 + 0.1,
+                        ),
+                    );
+                    let _ = writeln!(
+                        out,
+                        " RG {} w {} {} m {} {} l S Q",
+                        format_pdf_number((size * 0.06).max(0.5)),
+                        format_pdf_number(*x),
+                        format_pdf_number(line_y),
+                        format_pdf_number(*x + fonts.text_width(*face, *size, text)),
+                        format_pdf_number(line_y)
+                    );
+                }
+            }
+            Op::Rect {
+                x,
+                y,
+                w,
+                h,
+                fill,
+                stroke,
+            } => {
+                let pdf_y = PAGE_HEIGHT - (*y + *h);
+                if let Some(color) = fill {
+                    out.push_str("q ");
+                    write_color(&mut out, *color);
+                    let _ = writeln!(
+                        out,
+                        " rg {} {} {} {} re f Q",
+                        format_pdf_number(*x),
+                        format_pdf_number(pdf_y),
+                        format_pdf_number(*w),
+                        format_pdf_number(*h)
+                    );
+                }
+                if let Some((color, width)) = stroke {
+                    out.push_str("q ");
+                    write_color(&mut out, *color);
+                    let _ = writeln!(
+                        out,
+                        " RG {} w {} {} {} {} re S Q",
+                        format_pdf_number(*width),
+                        format_pdf_number(*x),
+                        format_pdf_number(pdf_y),
+                        format_pdf_number(*w),
+                        format_pdf_number(*h)
+                    );
+                }
+            }
+            Op::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                width,
+            } => {
+                out.push_str("q ");
+                write_color(&mut out, *color);
+                let _ = writeln!(
+                    out,
+                    " RG {} w {} {} m {} {} l S Q",
+                    format_pdf_number(*width),
+                    format_pdf_number(*x1),
+                    format_pdf_number(PAGE_HEIGHT - *y1),
+                    format_pdf_number(*x2),
+                    format_pdf_number(PAGE_HEIGHT - *y2)
+                );
+            }
+        }
+    }
+    Ok(out.into_bytes())
+}
+
+/// Exports a shared-IR document to a multi-page A4 PDF with embedded,
+/// subsetted Noto Sans fonts. `title`, when present, is written to the PDF
+/// Info dictionary.
+pub fn document_to_pdf(doc: &Document, title: Option<&str>) -> Result<Vec<u8>> {
+    let fonts = ExportFonts::new()?;
+    let mut builder = LayoutBuilder::new(&fonts);
+    builder.layout_blocks(&doc.blocks, 0.0, 0);
+    let pages = builder.pages;
+    let used = collect_used_glyphs(&pages, &fonts);
+
+    let mut pdf = LopdfDocument::with_version("1.4");
+    let pdf_fonts = build_pdf_fonts(&mut pdf, &fonts, &used)?;
+    let pages_id = pdf.new_object_id();
+    let mut page_ids = Vec::with_capacity(pages.len());
+    for ops in &pages {
+        let content = build_page_content(ops, &pdf_fonts, &fonts)?;
+        let content_id = pdf
+            .try_add_object(Object::Stream(Stream::new(Dictionary::new(), content)))
+            .map_err(lopdf_error)?;
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(f64::from(PAGE_WIDTH)),
+                Object::Real(f64::from(PAGE_HEIGHT)),
+            ]),
+        );
+        page.set("Resources", Object::Reference(pdf_fonts.resources_id));
+        page.set("Contents", Object::Reference(content_id));
+        let page_id = pdf
+            .try_add_object(Object::Dictionary(page))
+            .map_err(lopdf_error)?;
+        page_ids.push(page_id);
+    }
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_dict.set(
+        "Kids",
+        Object::Array(page_ids.iter().map(|id| Object::Reference(*id)).collect()),
+    );
+    pages_dict.set("Count", Object::Integer(page_ids.len() as i64));
+    pdf.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let catalog_id = pdf
+        .try_add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        })
+        .map_err(lopdf_error)?;
+    pdf.trailer.set("Root", Object::Reference(catalog_id));
+    let mut info = Dictionary::new();
+    info.set("Producer", Object::string_literal("Notes"));
+    info.set("Creator", Object::string_literal("Notes"));
+    if let Some(title) = title {
+        let clean: String = title
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(500)
+            .collect();
+        let clean = clean.trim();
+        if !clean.is_empty() {
+            info.set("Title", pdf_utf16_string(clean));
+        }
+    }
+    let info_id = pdf
+        .try_add_object(Object::Dictionary(info))
+        .map_err(lopdf_error)?;
+    pdf.trailer.set("Info", Object::Reference(info_id));
+
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).map_err(CoreError::Io)?;
+    Ok(bytes)
+}

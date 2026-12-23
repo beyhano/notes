@@ -6,6 +6,7 @@ use gpui::{Pixels, Point, px};
 
 use crate::format::FormatAction;
 use crate::i18n::{Language, TextKey, tr, tr_args};
+use crate::tabs::FileKind;
 
 pub const CONTEXT_MENU_WIDTH: f32 = 220.0;
 pub const CONTEXT_MENU_ITEM_HEIGHT: f32 = 28.0;
@@ -30,6 +31,7 @@ pub enum ContextAction {
     Close,
     CloseOthers,
     CloseAll,
+    ExportPdf,
     Cut,
     Copy,
     Paste,
@@ -100,6 +102,7 @@ pub fn tree_menu_items(
     selection: &[PathBuf],
     primary_is_dir: bool,
     single_is_file: bool,
+    single_is_exportable: bool,
 ) -> Vec<ContextMenuItem> {
     if selection.len() == 1 {
         let open_label = if single_is_file || !primary_is_dir {
@@ -107,8 +110,14 @@ pub fn tree_menu_items(
         } else {
             tr(language, TextKey::Toggle)
         };
-        return vec![
-            menu_item(open_label, ContextAction::Open),
+        let mut items = vec![menu_item(open_label, ContextAction::Open)];
+        if single_is_file && single_is_exportable {
+            items.push(menu_item(
+                tr(language, TextKey::ExportPdf),
+                ContextAction::ExportPdf,
+            ));
+        }
+        items.extend([
             separated(menu_item(
                 tr(language, TextKey::NewFile),
                 ContextAction::NewFile,
@@ -136,7 +145,8 @@ pub fn tree_menu_items(
                 tr(language, TextKey::Delete),
                 ContextAction::Delete,
             ))),
-        ];
+        ]);
+        return items;
     }
 
     let count = selection.len().to_string();
@@ -160,20 +170,30 @@ pub fn tree_menu_items(
 }
 
 /// Builds the tab-bar context menu.
-pub fn tab_menu_items(language: Language) -> Vec<ContextMenuItem> {
-    vec![
+pub fn tab_menu_items(language: Language, exportable: bool) -> Vec<ContextMenuItem> {
+    let mut items = vec![
         menu_item(tr(language, TextKey::Close), ContextAction::Close),
         menu_item(
             tr(language, TextKey::CloseOthers),
             ContextAction::CloseOthers,
         ),
         menu_item(tr(language, TextKey::CloseAll), ContextAction::CloseAll),
-        separated(menu_item(
-            tr(language, TextKey::CopyPath),
-            ContextAction::CopyPath,
-        )),
-        menu_item(tr(language, TextKey::CopyName), ContextAction::CopyName),
-    ]
+    ];
+    if exportable {
+        items.push(separated(menu_item(
+            tr(language, TextKey::ExportPdf),
+            ContextAction::ExportPdf,
+        )));
+    }
+    items.push(separated(menu_item(
+        tr(language, TextKey::CopyPath),
+        ContextAction::CopyPath,
+    )));
+    items.push(menu_item(
+        tr(language, TextKey::CopyName),
+        ContextAction::CopyName,
+    ));
+    items
 }
 
 /// Builds the editor context menu. Formatting entries are only produced for
@@ -226,12 +246,17 @@ pub fn editor_menu_items(
 pub fn items_for_target(language: Language, target: &ContextTarget) -> Vec<ContextMenuItem> {
     match target {
         ContextTarget::Tree {
-            selection, is_dir, ..
+            selection,
+            primary,
+            is_dir,
         } => {
             let single_file = selection.len() == 1 && !*is_dir;
-            tree_menu_items(language, selection, *is_dir, single_file)
+            let exportable = single_file && FileKind::from_path(primary).is_exportable();
+            tree_menu_items(language, selection, *is_dir, single_file, exportable)
         }
-        ContextTarget::Tab { .. } => tab_menu_items(language),
+        ContextTarget::Tab { path } => {
+            tab_menu_items(language, FileKind::from_path(path).is_exportable())
+        }
         ContextTarget::Editor => editor_menu_items(language, false, false),
     }
 }
@@ -318,11 +343,12 @@ mod tests {
     #[test]
     fn single_file_menu_contains_expected_actions_and_danger_delete() {
         let selection = vec![PathBuf::from("note.md")];
-        let items = tree_menu_items(Language::English, &selection, false, true);
+        let items = tree_menu_items(Language::English, &selection, false, true, true);
         assert_eq!(
             actions(&items),
             vec![
                 ContextAction::Open,
+                ContextAction::ExportPdf,
                 ContextAction::NewFile,
                 ContextAction::NewFolder,
                 ContextAction::Rename,
@@ -335,9 +361,11 @@ mod tests {
             ]
         );
         assert_eq!(items[0].label, "Open");
-        let turkish = tree_menu_items(Language::Turkish, &selection, false, true);
+        assert_eq!(items[1].label, "Export as PDF…");
+        let turkish = tree_menu_items(Language::Turkish, &selection, false, true, true);
         assert_eq!(turkish[0].label, "Aç");
-        assert_eq!(turkish[1].label, "Yeni Dosya");
+        assert_eq!(turkish[1].label, "PDF olarak dışa aktar…");
+        assert_eq!(turkish[2].label, "Yeni Dosya");
         let delete = items
             .iter()
             .find(|item| item.action == ContextAction::Delete)
@@ -349,8 +377,13 @@ mod tests {
     #[test]
     fn single_directory_menu_uses_toggle_label() {
         let selection = vec![PathBuf::from("docs")];
-        let items = tree_menu_items(Language::English, &selection, true, false);
+        let items = tree_menu_items(Language::English, &selection, true, false, false);
         assert_eq!(items[0].label, "Toggle");
+        assert!(
+            !items
+                .iter()
+                .any(|item| item.action == ContextAction::ExportPdf)
+        );
         assert_eq!(items[0].action, ContextAction::Open);
         assert!(
             items
@@ -362,7 +395,7 @@ mod tests {
     #[test]
     fn multi_selection_menu_has_duplicate_copy_paths_refresh_and_count() {
         let selection = vec![PathBuf::from("a.md"), PathBuf::from("dir")];
-        let items = tree_menu_items(Language::English, &selection, false, false);
+        let items = tree_menu_items(Language::English, &selection, false, false, false);
         assert_eq!(
             actions(&items),
             vec![
@@ -440,18 +473,25 @@ mod tests {
 
     #[test]
     fn tab_menu_contains_close_variants_and_copy_actions() {
-        let items = tab_menu_items(Language::English);
+        let items = tab_menu_items(Language::English, true);
         assert_eq!(
             actions(&items),
             vec![
                 ContextAction::Close,
                 ContextAction::CloseOthers,
                 ContextAction::CloseAll,
+                ContextAction::ExportPdf,
                 ContextAction::CopyPath,
                 ContextAction::CopyName,
             ]
         );
         assert!(items.iter().all(|item| item.enabled));
+        assert!(
+            items
+                .iter()
+                .find(|item| item.action == ContextAction::ExportPdf)
+                .is_some_and(|item| item.separator_before)
+        );
         assert!(
             items
                 .iter()
@@ -464,6 +504,19 @@ mod tests {
         assert_eq!(
             actions(&items_for_target(Language::English, &target)),
             actions(&items)
+        );
+        let pdf_items = tab_menu_items(Language::English, false);
+        assert!(
+            !pdf_items
+                .iter()
+                .any(|item| item.action == ContextAction::ExportPdf)
+        );
+        let pdf_target = ContextTarget::Tab {
+            path: PathBuf::from("doc.pdf"),
+        };
+        assert_eq!(
+            actions(&items_for_target(Language::English, &pdf_target)),
+            actions(&pdf_items)
         );
     }
 

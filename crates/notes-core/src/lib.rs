@@ -6,6 +6,7 @@
 pub mod csv;
 pub mod document;
 pub mod error;
+pub mod export;
 pub mod html;
 pub mod markdown;
 pub mod office;
@@ -16,6 +17,7 @@ pub mod workspace;
 pub use csv::{MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_csv};
 pub use document::{Block, Document, Inline};
 pub use error::{CoreError, Result};
+pub use export::document_to_pdf;
 pub use html::parse_html;
 pub use markdown::parse_markdown;
 pub use office::{parse_docx, parse_pptx, parse_xlsx};

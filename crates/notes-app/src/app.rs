@@ -1,10 +1,11 @@
 //! Top-level application shell entity.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -16,8 +17,8 @@ use gpui::{
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{
-    CoreError, Document, SearchHit, Workspace, parse_csv, parse_docx, parse_html, parse_markdown,
-    parse_pptx, parse_xlsx,
+    Block, CoreError, Document, Inline, SearchHit, Workspace, document_to_pdf, parse_csv,
+    parse_docx, parse_html, parse_markdown, parse_pptx, parse_xlsx,
 };
 
 use crate::config::{
@@ -1177,11 +1178,161 @@ impl AppShell {
                     );
                     cx.notify();
                 }
+                PaletteAction::ExportActivePdf => {
+                    if let Some(path) = self.active_path() {
+                        self.start_export_pdf(path, window, cx);
+                    } else {
+                        self.last_error =
+                            Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
+                        cx.notify();
+                    }
+                }
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
             },
         }
+    }
+
+    fn export_text_content(&self, path: &Path, cx: &App) -> std::result::Result<String, String> {
+        if let Some(editor) = self.editors.get(path) {
+            return Ok(editor.read(cx).content().to_string());
+        }
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| tr(self.language, TextKey::NoFolderIsOpen).to_string())?;
+        workspace.read(path).map_err(|err| err.to_string())
+    }
+
+    fn resolve_export_document(
+        &self,
+        path: &Path,
+        kind: FileKind,
+        cx: &App,
+    ) -> std::result::Result<Document, String> {
+        match kind {
+            FileKind::Markdown => {
+                let content = self.export_text_content(path, cx)?;
+                parse_markdown(&content).map_err(|err| err.to_string())
+            }
+            FileKind::Plain => {
+                let content = self.export_text_content(path, cx)?;
+                Ok(plain_text_document(&content))
+            }
+            FileKind::Html => {
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| tr(self.language, TextKey::NoFolderIsOpen).to_string())?;
+                let content = workspace.read(path).map_err(|err| err.to_string())?;
+                parse_html(&content).map_err(|err| err.to_string())
+            }
+            FileKind::Docx | FileKind::Xlsx | FileKind::Pptx | FileKind::Csv => {
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| tr(self.language, TextKey::NoFolderIsOpen).to_string())?;
+                let bytes = workspace.read_bytes(path).map_err(|err| err.to_string())?;
+                match kind {
+                    FileKind::Docx => parse_docx(&bytes),
+                    FileKind::Xlsx => parse_xlsx(&bytes),
+                    FileKind::Pptx => parse_pptx(&bytes),
+                    FileKind::Csv => parse_csv(&bytes),
+                    _ => {
+                        return Err(tr(self.language, TextKey::ExportUnsupported).to_string());
+                    }
+                }
+                .map_err(|err| err.to_string())
+            }
+            FileKind::Pdf => Err(tr(self.language, TextKey::ExportUnsupported).to_string()),
+        }
+    }
+
+    fn start_export_pdf(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = FileKind::from_path(&path);
+        if !kind.is_exportable() {
+            self.last_error = Some(tr(self.language, TextKey::ExportUnsupported).to_string());
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.workspace_root() else {
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
+            cx.notify();
+            return;
+        };
+        let document = match self.resolve_export_document(&path, kind, cx) {
+            Ok(document) => document,
+            Err(err) => {
+                self.last_error = Some(tr_args(self.language, TextKey::ExportFailed, &[&err]));
+                cx.notify();
+                return;
+            }
+        };
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned());
+        let suggested = pdf_suggested_name(&path);
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| root.clone(), |parent| root.join(parent));
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => {
+                    this.update_in(cx, |this, window, cx| {
+                        this.restore_focus(window, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let error_text = err.to_string();
+                    this.update_in(cx, |this, _window, cx| {
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::ExportFailed,
+                            &[&error_text],
+                        ));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let dest = ensure_pdf_extension(selected);
+            let dest_for_task = dest.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = document_to_pdf(&document, title.as_deref())
+                        .map_err(|err| err.to_string())?;
+                    write_export_atomic(&dest_for_task, &bytes).map_err(|err| err.to_string())?;
+                    Ok::<PathBuf, String>(dest_for_task)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(path) => {
+                        let path_text = path.display().to_string();
+                        this.status_message =
+                            Some(tr_args(this.language, TextKey::ExportedTo, &[&path_text]));
+                        this.last_error = None;
+                    }
+                    Err(err) => {
+                        this.last_error =
+                            Some(tr_args(this.language, TextKey::ExportFailed, &[&err]));
+                    }
+                }
+                this.restore_focus(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn active_path(&self) -> Option<PathBuf> {
@@ -1827,6 +1978,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ContextAction::ExportPdf => {
+                self.start_export_pdf(primary, window, cx);
+            }
             ContextAction::Open => {
                 if is_dir {
                     if let Some(workspace) = self.workspace.as_ref() {
@@ -1943,6 +2097,9 @@ impl AppShell {
                     self.tabs.iter().map(|tab| tab.path.clone()).collect();
                 let targets = context_menu::close_all_paths(&tab_paths);
                 self.close_tab_paths_with_prompt(targets, window, cx);
+            }
+            ContextAction::ExportPdf => {
+                self.start_export_pdf(path, window, cx);
             }
             ContextAction::CopyPath => {
                 let path_text = path.display().to_string();
@@ -3991,6 +4148,87 @@ fn open_error_message(language: Language, path: &Path, err: &CoreError) -> Strin
     }
 }
 
+static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn plain_text_document(content: &str) -> Document {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut blocks = Vec::new();
+    for paragraph in normalized.split("\n\n") {
+        let lines: Vec<&str> = paragraph
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let mut inlines = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                inlines.push(Inline::LineBreak);
+            }
+            inlines.push(Inline::Text((*line).to_string()));
+        }
+        blocks.push(Block::Paragraph(inlines));
+    }
+    Document::new(blocks)
+}
+
+fn pdf_suggested_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .filter(|stem| !stem.is_empty())
+        .map_or_else(
+            || "export".to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+    format!("{stem}.pdf")
+}
+
+fn ensure_pdf_extension(mut path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+    {
+        return path;
+    }
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "export".into());
+    name.push(".pdf");
+    path.set_file_name(name);
+    path
+}
+
+fn write_export_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest.file_name().map_or_else(
+        || "export.pdf".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let pid = std::process::id();
+    let counter = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{file_name}.tmp.{pid}.{counter}"));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, dest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 fn save_target_exists(workspace_root: &Path, path: &Path) -> bool {
     workspace_root.join(path).is_file()
 }
@@ -4695,6 +4933,57 @@ mod tests {
             context_new_target_dir(&multi, Path::new("root.txt"), false),
             PathBuf::new()
         );
+    }
+
+    #[test]
+    fn export_helpers_build_plain_documents_and_pdf_names() {
+        let document = plain_text_document("First line\nsecond line\n\nSecond paragraph\r\n\r\n");
+        assert_eq!(document.blocks.len(), 2);
+        assert_eq!(
+            document.blocks[0],
+            Block::Paragraph(vec![
+                Inline::Text("First line".to_string()),
+                Inline::LineBreak,
+                Inline::Text("second line".to_string()),
+            ])
+        );
+        assert_eq!(
+            document.blocks[1],
+            Block::Paragraph(vec![Inline::Text("Second paragraph".to_string())])
+        );
+        assert_eq!(pdf_suggested_name(Path::new("notes/todo.md")), "todo.pdf");
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/out")),
+            PathBuf::from("/tmp/out.pdf")
+        );
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/out.PDF")),
+            PathBuf::from("/tmp/out.PDF")
+        );
+        assert_eq!(
+            ensure_pdf_extension(PathBuf::from("/tmp/out.txt")),
+            PathBuf::from("/tmp/out.txt.pdf")
+        );
+    }
+
+    #[test]
+    fn export_atomic_write_replaces_target_and_cleans_temp_files() {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("notes-app-export-test-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let dest = dir.join("out.pdf");
+        write_export_atomic(&dest, b"first").expect("write");
+        write_export_atomic(&dest, b"second").expect("replace");
+        assert_eq!(fs::read(&dest).expect("read"), b"second");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["out.pdf".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

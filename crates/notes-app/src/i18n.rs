@@ -269,6 +269,11 @@ pub enum TextKey {
     FileWatcherUnavailable,
     PdfMergePickerFailed,
     PdfMergePickerClosed,
+    ExportPdf,
+    CommandExportActivePdf,
+    ExportedTo,
+    ExportFailed,
+    ExportUnsupported,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1422,6 +1427,31 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Dosya seçici beklenmedik şekilde kapandı",
             Language::German => "Dateiauswahl wurde unerwartet geschlossen",
         },
+        TextKey::ExportPdf => match lang {
+            Language::English => "Export as PDF…",
+            Language::Turkish => "PDF olarak dışa aktar…",
+            Language::German => "Als PDF exportieren…",
+        },
+        TextKey::CommandExportActivePdf => match lang {
+            Language::English => "Export Active File as PDF",
+            Language::Turkish => "Etkin Dosyayı PDF Olarak Dışa Aktar",
+            Language::German => "Aktive Datei als PDF exportieren",
+        },
+        TextKey::ExportedTo => match lang {
+            Language::English => "Exported to {0}",
+            Language::Turkish => "{0} konumuna dışa aktarıldı",
+            Language::German => "Nach {0} exportiert",
+        },
+        TextKey::ExportFailed => match lang {
+            Language::English => "Could not export PDF: {0}",
+            Language::Turkish => "PDF dışa aktarılamadı: {0}",
+            Language::German => "PDF konnte nicht exportiert werden: {0}",
+        },
+        TextKey::ExportUnsupported => match lang {
+            Language::English => "This file cannot be exported as PDF",
+            Language::Turkish => "Bu dosya PDF olarak dışa aktarılamaz",
+            Language::German => "Diese Datei kann nicht als PDF exportiert werden",
+        },
     }
 }
 
@@ -1687,6 +1717,11 @@ mod tests {
         TextKey::FileWatcherUnavailable,
         TextKey::PdfMergePickerFailed,
         TextKey::PdfMergePickerClosed,
+        TextKey::ExportPdf,
+        TextKey::CommandExportActivePdf,
+        TextKey::ExportedTo,
+        TextKey::ExportFailed,
+        TextKey::ExportUnsupported,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {

@@ -36,6 +36,11 @@ impl FileKind {
         }
     }
 
+    /// Returns whether this kind can be exported to PDF.
+    pub fn is_exportable(self) -> bool {
+        !matches!(self, Self::Pdf)
+    }
+
     pub fn label(self, language: Language) -> &'static str {
         match self {
             Self::Markdown => tr(language, TextKey::FileKindMarkdown),
@@ -176,6 +181,10 @@ mod tests {
         assert_eq!(FileKind::Csv.label(Language::English), "CSV Spreadsheet");
         assert_eq!(FileKind::Csv.label(Language::Turkish), "CSV Tablosu");
         assert_eq!(FileKind::Csv.label(Language::German), "CSV-Tabelle");
+        assert!(FileKind::Markdown.is_exportable());
+        assert!(FileKind::Plain.is_exportable());
+        assert!(FileKind::Csv.is_exportable());
+        assert!(!FileKind::Pdf.is_exportable());
     }
 
     #[test]

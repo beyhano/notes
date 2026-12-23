@@ -176,7 +176,7 @@ fn clamp_text_size(size_pt: f32) -> f32 {
     }
 }
 
-fn format_pdf_number(value: f32) -> String {
+pub(crate) fn format_pdf_number(value: f32) -> String {
     let value = finite(value, 0.0);
     if value == 0.0 {
         return "0".to_string();
@@ -190,7 +190,7 @@ fn format_pdf_number(value: f32) -> String {
     }
 }
 
-fn font_post_script_name(face: &Face<'_>) -> String {
+pub(crate) fn font_post_script_name(face: &Face<'_>) -> String {
     let raw = face
         .names()
         .into_iter()
@@ -208,15 +208,18 @@ fn font_post_script_name(face: &Face<'_>) -> String {
     }
 }
 
-struct FontDescriptorMetrics {
-    bbox: [i64; 4],
-    ascent: i64,
-    descent: i64,
-    cap_height: i64,
-    post_script_name: String,
+pub(crate) struct FontDescriptorMetrics {
+    pub(crate) bbox: [i64; 4],
+    pub(crate) ascent: i64,
+    pub(crate) descent: i64,
+    pub(crate) cap_height: i64,
+    pub(crate) post_script_name: String,
 }
 
-fn font_descriptor_metrics(face: &Face<'_>, fallback: &Face<'_>) -> FontDescriptorMetrics {
+pub(crate) fn font_descriptor_metrics(
+    face: &Face<'_>,
+    fallback: &Face<'_>,
+) -> FontDescriptorMetrics {
     let chosen = if face.units_per_em() == 0 {
         fallback
     } else {
@@ -249,7 +252,7 @@ fn font_descriptor_metrics(face: &Face<'_>, fallback: &Face<'_>) -> FontDescript
     }
 }
 
-fn map_glyph(remapped: bool, remapper: &GlyphRemapper, old_gid: u16) -> u16 {
+pub(crate) fn map_glyph(remapped: bool, remapper: &GlyphRemapper, old_gid: u16) -> u16 {
     if remapped {
         remapper.get(old_gid).unwrap_or(0)
     } else {
@@ -281,7 +284,7 @@ fn map_text_glyphs(face: &Face<'_>, text: &str) -> Result<(Vec<u16>, BTreeMap<u1
     Ok((glyphs, used_glyphs))
 }
 
-fn build_glyph_hex(glyphs: &[u16]) -> String {
+pub(crate) fn build_glyph_hex(glyphs: &[u16]) -> String {
     let mut out = String::with_capacity(glyphs.len() * 4);
     for glyph in glyphs {
         out.push_str(&format!("{glyph:04X}"));
@@ -289,7 +292,7 @@ fn build_glyph_hex(glyphs: &[u16]) -> String {
     out
 }
 
-fn build_width_array(widths: &[(u16, i64)]) -> Object {
+pub(crate) fn build_width_array(widths: &[(u16, i64)]) -> Object {
     let mut items = Vec::new();
     let mut index = 0usize;
     while index < widths.len() {
@@ -307,7 +310,7 @@ fn build_width_array(widths: &[(u16, i64)]) -> Object {
     Object::Array(items)
 }
 
-fn build_to_unicode_cmap(glyphs: &[(u16, char)]) -> String {
+pub(crate) fn build_to_unicode_cmap(glyphs: &[(u16, char)]) -> String {
     let mut out = String::from(
         "/CIDInit /ProcSet findresource begin\n\
          12 dict begin\n\
@@ -355,7 +358,7 @@ fn unique_sibling_path(path: &Path, tag: &str) -> PathBuf {
     ))
 }
 
-fn pdf_utf16_string(text: &str) -> Object {
+pub(crate) fn pdf_utf16_string(text: &str) -> Object {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.extend_from_slice(&[0xFE, 0xFF]);
     for unit in text.encode_utf16() {
