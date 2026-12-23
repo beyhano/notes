@@ -140,6 +140,20 @@ fn supports_office_visual_preview(kind: FileKind) -> bool {
     matches!(kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx)
 }
 
+fn pdf_export_uses_office_conversion(kind: FileKind, format: ExportFormat) -> bool {
+    format == ExportFormat::Pdf && supports_office_visual_preview(kind)
+}
+
+fn is_valid_pdf_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.starts_with(b"%PDF-")
+}
+
+fn converted_office_pdf_bytes(source_abs: &Path, cache_root: &Path) -> Option<Vec<u8>> {
+    let pdf_path = convert_office_to_pdf(source_abs, cache_root).ok()?;
+    let bytes = std::fs::read(&pdf_path).ok()?;
+    is_valid_pdf_bytes(&bytes).then_some(bytes)
+}
+
 fn should_start_office_conversion(
     kind: FileKind,
     tab_path: &Path,
@@ -1503,8 +1517,15 @@ impl AppShell {
             cx.notify();
             return;
         };
-        let document = match self.resolve_export_document(&path, kind, format, cx) {
-            Ok(document) => document,
+        let office_conversion = pdf_export_uses_office_conversion(kind, format).then(|| {
+            (
+                root.join(&path),
+                std::env::temp_dir().join("notes-office-preview"),
+            )
+        });
+        let structural_document = match self.resolve_export_document(&path, kind, format, cx) {
+            Ok(document) => Ok(document),
+            Err(err) if office_conversion.is_some() => Err(err),
             Err(err) => {
                 self.last_error = Some(tr_args(self.language, format.error_key(), &[&err]));
                 cx.notify();
@@ -1563,24 +1584,51 @@ impl AppShell {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let structural = structural_document.as_ref().map_err(|err| err.clone());
                     let bytes = match format {
                         ExportFormat::Pdf => {
-                            document_to_pdf_with_options(&document, title.as_deref(), &options)
+                            let converted =
+                                office_conversion
+                                    .as_ref()
+                                    .and_then(|(source_abs, cache_root)| {
+                                        converted_office_pdf_bytes(source_abs, cache_root)
+                                    });
+                            if let Some(bytes) = converted {
+                                bytes
+                            } else {
+                                let document = structural?;
+                                document_to_pdf_with_options(document, title.as_deref(), &options)
+                                    .map_err(|err| err.to_string())?
+                            }
                         }
-                        ExportFormat::Docx => document_to_docx(
-                            &document,
-                            title.as_deref(),
-                            options.base_dir.as_deref(),
-                        ),
-                        ExportFormat::Pptx => document_to_pptx(
-                            &document,
-                            title.as_deref(),
-                            options.base_dir.as_deref(),
-                        ),
-                        ExportFormat::Xlsx => document_to_xlsx(&document, title.as_deref()),
-                        ExportFormat::Csv => document_to_csv(&document),
-                    }
-                    .map_err(|err| err.to_string())?;
+                        ExportFormat::Docx => {
+                            let document = structural?;
+                            document_to_docx(
+                                document,
+                                title.as_deref(),
+                                options.base_dir.as_deref(),
+                            )
+                            .map_err(|err| err.to_string())?
+                        }
+                        ExportFormat::Pptx => {
+                            let document = structural?;
+                            document_to_pptx(
+                                document,
+                                title.as_deref(),
+                                options.base_dir.as_deref(),
+                            )
+                            .map_err(|err| err.to_string())?
+                        }
+                        ExportFormat::Xlsx => {
+                            let document = structural?;
+                            document_to_xlsx(document, title.as_deref())
+                                .map_err(|err| err.to_string())?
+                        }
+                        ExportFormat::Csv => {
+                            let document = structural?;
+                            document_to_csv(document).map_err(|err| err.to_string())?
+                        }
+                    };
                     write_export_atomic(&dest_for_task, &bytes).map_err(|err| err.to_string())?;
                     Ok::<PathBuf, String>(dest_for_task)
                 })
@@ -5531,6 +5579,60 @@ mod tests {
         assert!(supports_office_visual_preview(FileKind::Pptx));
         assert!(!supports_office_visual_preview(FileKind::Csv));
         assert!(!supports_office_visual_preview(FileKind::Pdf));
+    }
+
+    #[test]
+    fn pdf_export_uses_office_conversion_only_for_office_sources() {
+        assert!(pdf_export_uses_office_conversion(
+            FileKind::Docx,
+            ExportFormat::Pdf
+        ));
+        assert!(pdf_export_uses_office_conversion(
+            FileKind::Xlsx,
+            ExportFormat::Pdf
+        ));
+        assert!(pdf_export_uses_office_conversion(
+            FileKind::Pptx,
+            ExportFormat::Pdf
+        ));
+        assert!(!pdf_export_uses_office_conversion(
+            FileKind::Markdown,
+            ExportFormat::Pdf
+        ));
+        assert!(!pdf_export_uses_office_conversion(
+            FileKind::Html,
+            ExportFormat::Pdf
+        ));
+        assert!(!pdf_export_uses_office_conversion(
+            FileKind::Csv,
+            ExportFormat::Pdf
+        ));
+        assert!(!pdf_export_uses_office_conversion(
+            FileKind::Plain,
+            ExportFormat::Pdf
+        ));
+        assert!(!pdf_export_uses_office_conversion(
+            FileKind::Pdf,
+            ExportFormat::Pdf
+        ));
+        for format in [
+            ExportFormat::Docx,
+            ExportFormat::Pptx,
+            ExportFormat::Xlsx,
+            ExportFormat::Csv,
+        ] {
+            assert!(!pdf_export_uses_office_conversion(FileKind::Docx, format));
+            assert!(!pdf_export_uses_office_conversion(FileKind::Xlsx, format));
+            assert!(!pdf_export_uses_office_conversion(FileKind::Pptx, format));
+        }
+    }
+
+    #[test]
+    fn valid_pdf_bytes_require_header_and_non_empty() {
+        assert!(is_valid_pdf_bytes(b"%PDF-1.7\n"));
+        assert!(!is_valid_pdf_bytes(b""));
+        assert!(!is_valid_pdf_bytes(b"%PDF"));
+        assert!(!is_valid_pdf_bytes(b"not a pdf"));
     }
 
     #[test]
