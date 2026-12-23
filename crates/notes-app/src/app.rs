@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -41,6 +42,7 @@ use crate::search_ui::{SEARCH_DEBOUNCE_MS, highlight_ranges, search_summary};
 use crate::tabs::{self, FileKind, Tab};
 use crate::theme::{Theme, ThemeKind};
 use crate::tree::{FileTree, FileTreeEvent};
+use crate::watcher::{self, DiskRead, EditAction, FsEventKind, PathEvent, WorkspaceWatcher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarView {
@@ -49,6 +51,7 @@ enum SidebarView {
 }
 
 const ACTIVITY_BAR_WIDTH: f32 = 44.0;
+const WATCH_POLL_MS: u64 = 300;
 const MAIN_MIN_WIDTH: f32 = 320.0;
 const DIVIDER_WIDTH: f32 = 5.0;
 
@@ -202,6 +205,8 @@ pub struct AppShell {
     prompt_input: Option<Entity<PromptInput>>,
     allow_close: bool,
     focus_handle: FocusHandle,
+    watcher: Option<WorkspaceWatcher>,
+    watcher_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -372,6 +377,8 @@ impl AppShell {
             prompt_input: None,
             allow_close: false,
             focus_handle,
+            watcher: None,
+            watcher_generation: 0,
             _subscriptions: vec![
                 tree_subscription,
                 preview_subscription,
@@ -440,6 +447,7 @@ impl AppShell {
             TextKey::StatusOpened,
             &[&root.display().to_string()],
         ));
+        self.start_workspace_watcher(root.clone(), window, cx);
         self.config.last_folder = Some(root);
         self.config.theme = self.theme_kind;
         if let Err(err) = self.config.save() {
@@ -1502,6 +1510,221 @@ impl AppShell {
     }
 
     // --- Tree operations and prompts -------------------------------------
+
+    fn start_workspace_watcher(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.watcher = None;
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        let generation = self.watcher_generation;
+        match WorkspaceWatcher::start(root) {
+            Ok((watcher, receiver)) => {
+                self.watcher = Some(watcher);
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(WATCH_POLL_MS))
+                            .await;
+                        let mut events = Vec::new();
+                        let mut disconnected = false;
+                        loop {
+                            match receiver.try_recv() {
+                                Ok(event) => events.push(event),
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let keep_going = this
+                            .update_in(cx, move |this, window, cx| {
+                                if this.watcher_generation != generation {
+                                    return false;
+                                }
+                                if !events.is_empty() {
+                                    this.handle_watcher_events(events, window, cx);
+                                }
+                                !disconnected
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.status_message = Some(tr_args(
+                    self.language,
+                    TextKey::FileWatcherUnavailable,
+                    &[&error],
+                ));
+            }
+        }
+    }
+
+    fn handle_watcher_events(
+        &mut self,
+        events: Vec<PathEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let events = watcher::coalesce_events(events);
+        if events.is_empty() || self.workspace.is_none() {
+            return;
+        }
+        let Some(root) = self.workspace_root() else {
+            return;
+        };
+        self.refresh_tree(cx);
+
+        let tabs_snapshot = self.tabs.clone();
+        let active_path = self.active_path();
+        let mut status_message: Option<String> = None;
+        let mut error_message: Option<String> = None;
+        let mut reloaded = false;
+
+        for tab in &tabs_snapshot {
+            let Some(event) = events
+                .iter()
+                .find(|event| watcher::event_affects_target(event, &tab.path))
+            else {
+                continue;
+            };
+            match tab.kind {
+                FileKind::Markdown | FileKind::Plain => {
+                    let disk = match self.workspace.as_ref() {
+                        Some(workspace) => match workspace.read(&tab.path) {
+                            Ok(content) => DiskRead::Content(content),
+                            Err(CoreError::NotFound(_)) => DiskRead::NotFound,
+                            Err(err) => DiskRead::Error(err.to_string()),
+                        },
+                        None => continue,
+                    };
+                    let Some(editor) = self.editors.get(&tab.path).cloned() else {
+                        continue;
+                    };
+                    let user_content = editor.read(cx).content().to_string();
+                    let saved_content = self
+                        .saved_contents
+                        .get(&tab.path)
+                        .cloned()
+                        .unwrap_or_default();
+                    let dirty = self
+                        .tabs
+                        .iter()
+                        .find(|candidate| candidate.path == tab.path)
+                        .map_or(tab.dirty, |candidate| candidate.dirty);
+                    match watcher::decide_editable_change(
+                        &disk,
+                        &user_content,
+                        &saved_content,
+                        dirty,
+                    ) {
+                        EditAction::None => {}
+                        EditAction::Reload { content } => {
+                            self.saved_contents
+                                .insert(tab.path.clone(), content.clone());
+                            if let Some(candidate) =
+                                self.tabs.iter_mut().find(|t| t.path == tab.path)
+                            {
+                                candidate.dirty = false;
+                            }
+                            editor.update(cx, |editor, cx| {
+                                editor.set_content(content, window, cx);
+                            });
+                            self.markdown_requested.remove(&tab.path);
+                            self.markdown_documents.remove(&tab.path);
+                            if tab.kind == FileKind::Markdown
+                                && active_path.as_deref() == Some(tab.path.as_path())
+                            {
+                                self.update_preview_for_active_tab(cx);
+                            }
+                            status_message = Some(
+                                tr(self.language, TextKey::StatusReloadedFromDisk).to_string(),
+                            );
+                            reloaded = true;
+                        }
+                        EditAction::MarkClean => {
+                            if let DiskRead::Content(content) = &disk {
+                                self.saved_contents
+                                    .insert(tab.path.clone(), content.clone());
+                            }
+                            if let Some(candidate) =
+                                self.tabs.iter_mut().find(|t| t.path == tab.path)
+                            {
+                                candidate.dirty = false;
+                            }
+                        }
+                        EditAction::WarnConflict => {
+                            error_message =
+                                Some(tr(self.language, TextKey::FileChangedConflict).to_string());
+                        }
+                        EditAction::WarnDeleted => {
+                            error_message =
+                                Some(tr(self.language, TextKey::FileRemovedOnDisk).to_string());
+                            self.markdown_requested.remove(&tab.path);
+                            self.markdown_documents.remove(&tab.path);
+                        }
+                        EditAction::WarnError => {
+                            let detail = match &disk {
+                                DiskRead::Error(message) => message.clone(),
+                                _ => String::new(),
+                            };
+                            error_message = Some(tr_args(
+                                self.language,
+                                TextKey::FileReloadFailed,
+                                &[&detail],
+                            ));
+                        }
+                    }
+                }
+                FileKind::Html
+                | FileKind::Docx
+                | FileKind::Xlsx
+                | FileKind::Pptx
+                | FileKind::Csv => {
+                    self.html_cache.remove(&tab.path);
+                    self.markdown_requested.remove(&tab.path);
+                    self.markdown_documents.remove(&tab.path);
+                    if active_path.as_deref() == Some(tab.path.as_path()) {
+                        self.update_preview_for_active_tab(cx);
+                    }
+                }
+                FileKind::Pdf => {
+                    if active_path.as_deref() == Some(tab.path.as_path()) {
+                        let abs_path = root.join(&tab.path);
+                        if event.kind == FsEventKind::Removed || !abs_path.is_file() {
+                            self.pdf_view.update(cx, |view, cx| view.clear(cx));
+                            error_message =
+                                Some(tr(self.language, TextKey::FileRemovedOnDisk).to_string());
+                        } else {
+                            let pdf_path = tab.path.clone();
+                            let root = root.clone();
+                            self.pdf_view.update(cx, |view, cx| {
+                                view.reload(pdf_path, root, cx);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(message) = error_message {
+            self.last_error = Some(message);
+        } else if reloaded {
+            self.last_error = None;
+        }
+        if let Some(message) = status_message {
+            self.status_message = Some(message);
+        }
+        cx.notify();
+    }
 
     fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         if let Some(workspace) = self.workspace.as_ref() {

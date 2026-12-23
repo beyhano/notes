@@ -259,6 +259,11 @@ pub enum TextKey {
     PdfTextTitle,
     PdfTextPrompt,
     AddButton,
+    StatusReloadedFromDisk,
+    FileChangedConflict,
+    FileRemovedOnDisk,
+    FileReloadFailed,
+    FileWatcherUnavailable,
     PdfMergePickerFailed,
     PdfMergePickerClosed,
 }
@@ -1362,6 +1367,33 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Ekle",
             Language::German => "Hinzufügen",
         },
+        TextKey::StatusReloadedFromDisk => match lang {
+            Language::English => "Reloaded from disk",
+            Language::Turkish => "Diskten yeniden yüklendi",
+            Language::German => "Von Datenträger neu geladen",
+        },
+        TextKey::FileChangedConflict => match lang {
+            Language::English => "File changed on disk; your unsaved changes were kept",
+            Language::Turkish => "Dosya diskte değişti; kaydedilmemiş değişiklikleriniz korundu",
+            Language::German => {
+                "Datei auf dem Datenträger geändert; Ihre ungespeicherten Änderungen wurden beibehalten"
+            }
+        },
+        TextKey::FileRemovedOnDisk => match lang {
+            Language::English => "File removed on disk",
+            Language::Turkish => "Dosya diskten kaldırıldı",
+            Language::German => "Datei auf dem Datenträger entfernt",
+        },
+        TextKey::FileReloadFailed => match lang {
+            Language::English => "Could not reload changed file: {0}",
+            Language::Turkish => "Değişen dosya yeniden yüklenemedi: {0}",
+            Language::German => "Geänderte Datei konnte nicht neu geladen werden: {0}",
+        },
+        TextKey::FileWatcherUnavailable => match lang {
+            Language::English => "File watching unavailable: {0}",
+            Language::Turkish => "Dosya izleme kullanılamıyor: {0}",
+            Language::German => "Dateiüberwachung nicht verfügbar: {0}",
+        },
         TextKey::PdfMergePickerFailed => match lang {
             Language::English => "Could not open file picker: {0}",
             Language::Turkish => "Dosya seçici açılamadı: {0}",
@@ -1627,6 +1659,11 @@ mod tests {
         TextKey::PdfTextTitle,
         TextKey::PdfTextPrompt,
         TextKey::AddButton,
+        TextKey::StatusReloadedFromDisk,
+        TextKey::FileChangedConflict,
+        TextKey::FileRemovedOnDisk,
+        TextKey::FileReloadFailed,
+        TextKey::FileWatcherUnavailable,
         TextKey::PdfMergePickerFailed,
         TextKey::PdfMergePickerClosed,
     ];

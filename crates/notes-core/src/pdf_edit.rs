@@ -15,6 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, StringFormat};
+use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId};
 
 use crate::error::{CoreError, Result};
@@ -139,6 +140,55 @@ fn font_post_script_name(face: &Face<'_>) -> String {
         "NotoSans-Regular".to_string()
     } else {
         cleaned
+    }
+}
+
+struct FontDescriptorMetrics {
+    bbox: [i64; 4],
+    ascent: i64,
+    descent: i64,
+    cap_height: i64,
+    post_script_name: String,
+}
+
+fn font_descriptor_metrics(face: &Face<'_>, fallback: &Face<'_>) -> FontDescriptorMetrics {
+    let chosen = if face.units_per_em() == 0 {
+        fallback
+    } else {
+        face
+    };
+    let units_per_em = chosen.units_per_em().max(1);
+    let scale = 1000.0 / f64::from(units_per_em);
+    let scaled = |value: f64| -> i64 { (value * scale).round() as i64 };
+    let bbox = chosen.global_bounding_box();
+    let ascent = scaled(f64::from(chosen.ascender()));
+    let descent = scaled(f64::from(chosen.descender()));
+    let cap_height = chosen
+        .tables()
+        .os2
+        .and_then(|os2| os2.capital_height())
+        .map(|value| scaled(f64::from(value)))
+        .filter(|value| *value > 0)
+        .unwrap_or(ascent);
+    FontDescriptorMetrics {
+        bbox: [
+            scaled(f64::from(bbox.x_min)),
+            scaled(f64::from(bbox.y_min)),
+            scaled(f64::from(bbox.x_max)),
+            scaled(f64::from(bbox.y_max)),
+        ],
+        ascent,
+        descent,
+        cap_height,
+        post_script_name: font_post_script_name(chosen),
+    }
+}
+
+fn map_glyph(remapped: bool, remapper: &GlyphRemapper, old_gid: u16) -> u16 {
+    if remapped {
+        remapper.get(old_gid).unwrap_or(0)
+    } else {
+        old_gid
     }
 }
 
@@ -410,7 +460,6 @@ pub enum RectKind {
 pub struct PdfEditSession {
     path: PathBuf,
     doc: LopdfDocument,
-    text_font_descriptor: Option<ObjectId>,
 }
 
 impl PdfEditSession {
@@ -432,7 +481,6 @@ impl PdfEditSession {
         Ok(Self {
             path: path.to_path_buf(),
             doc,
-            text_font_descriptor: None,
         })
     }
 
@@ -873,34 +921,14 @@ impl PdfEditSession {
         Ok(font_name)
     }
 
-    fn ensure_text_font_descriptor(&mut self, face: &Face<'_>) -> Result<ObjectId> {
-        if let Some(id) = self.text_font_descriptor
-            && self.doc.objects.contains_key(&id)
-        {
-            return Ok(id);
-        }
-        let units_per_em = face.units_per_em();
-        if units_per_em == 0 {
-            return Err(parse_error("embedded font has zero units per em"));
-        }
-        let scale = 1000.0 / f64::from(units_per_em);
-        let scaled = |value: f64| -> i64 { (value * scale).round() as i64 };
-        let bbox = face.global_bounding_box();
-        let ascent = scaled(f64::from(face.ascender()));
-        let descent = scaled(f64::from(face.descender()));
-        let cap_height = face
-            .tables()
-            .os2
-            .and_then(|os2| os2.capital_height())
-            .map(|value| scaled(f64::from(value)))
-            .filter(|value| *value > 0)
-            .unwrap_or(ascent);
-        let post_script_name = font_post_script_name(face);
-
+    fn build_text_font_descriptor(
+        &mut self,
+        metrics: &FontDescriptorMetrics,
+        font_data: &[u8],
+    ) -> Result<ObjectId> {
         let mut font_stream_dict = Dictionary::new();
-        font_stream_dict.set("Length1", Object::Integer(NOTO_SANS_REGULAR.len() as i64));
-        let font_stream =
-            Stream::new(font_stream_dict, NOTO_SANS_REGULAR.to_vec()).with_compression(false);
+        font_stream_dict.set("Length1", Object::Integer(font_data.len() as i64));
+        let font_stream = Stream::new(font_stream_dict, font_data.to_vec()).with_compression(false);
         let font_file_id = self
             .doc
             .try_add_object(Object::Stream(font_stream))
@@ -908,35 +936,38 @@ impl PdfEditSession {
 
         let mut descriptor = Dictionary::new();
         descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
-        descriptor.set("FontName", Object::Name(post_script_name.into_bytes()));
+        descriptor.set(
+            "FontName",
+            Object::Name(metrics.post_script_name.as_bytes().to_vec()),
+        );
         descriptor.set("Flags", Object::Integer(32));
         descriptor.set(
             "FontBBox",
-            Object::Array(vec![
-                Object::Integer(scaled(f64::from(bbox.x_min))),
-                Object::Integer(scaled(f64::from(bbox.y_min))),
-                Object::Integer(scaled(f64::from(bbox.x_max))),
-                Object::Integer(scaled(f64::from(bbox.y_max))),
-            ]),
+            Object::Array(
+                metrics
+                    .bbox
+                    .iter()
+                    .map(|value| Object::Integer(*value))
+                    .collect(),
+            ),
         );
         descriptor.set("ItalicAngle", Object::Integer(0));
-        descriptor.set("Ascent", Object::Integer(ascent));
-        descriptor.set("Descent", Object::Integer(descent));
-        descriptor.set("CapHeight", Object::Integer(cap_height));
+        descriptor.set("Ascent", Object::Integer(metrics.ascent));
+        descriptor.set("Descent", Object::Integer(metrics.descent));
+        descriptor.set("CapHeight", Object::Integer(metrics.cap_height));
         descriptor.set("StemV", Object::Integer(80));
         descriptor.set("FontFile2", Object::Reference(font_file_id));
-        let descriptor_id = self
-            .doc
+        self.doc
             .try_add_object(Object::Dictionary(descriptor))
-            .map_err(lopdf_error)?;
-        self.text_font_descriptor = Some(descriptor_id);
-        Ok(descriptor_id)
+            .map_err(lopdf_error)
     }
 
     fn build_cid_font(
         &mut self,
         face: &Face<'_>,
-        used_glyphs: &BTreeMap<u16, char>,
+        used_old_glyphs: &BTreeMap<u16, char>,
+        remapped: bool,
+        remapper: &GlyphRemapper,
         descriptor_id: ObjectId,
         post_script_name: &str,
     ) -> Result<ObjectId> {
@@ -945,16 +976,21 @@ impl PdfEditSession {
             return Err(parse_error("embedded font has zero units per em"));
         }
         let scale = 1000.0 / f64::from(units_per_em);
-        let widths: Vec<(u16, i64)> = used_glyphs
+        let mut widths: Vec<(u16, i64)> = used_old_glyphs
             .keys()
-            .map(|glyph| {
+            .map(|old_gid| {
                 let advance = face
-                    .glyph_hor_advance(GlyphId(*glyph))
+                    .glyph_hor_advance(GlyphId(*old_gid))
                     .map(f64::from)
                     .unwrap_or(f64::from(units_per_em));
-                (*glyph, (advance * scale).round() as i64)
+                (
+                    map_glyph(remapped, remapper, *old_gid),
+                    (advance * scale).round() as i64,
+                )
             })
             .collect();
+        widths.sort_by_key(|(glyph, _)| *glyph);
+        widths.dedup_by_key(|(glyph, _)| *glyph);
         let mut cid_system = Dictionary::new();
         cid_system.set("Registry", Object::string_literal("Adobe"));
         cid_system.set("Ordering", Object::string_literal("Identity"));
@@ -976,12 +1012,14 @@ impl PdfEditSession {
             .map_err(lopdf_error)
     }
 
-    /// Adds visible, selectable text to the page content using the embedded
-    /// Noto Sans font (Type0/Identity-H) with a ToUnicode CMap.
+    /// Adds visible, selectable text to the page content using a subset of
+    /// the embedded Noto Sans font (Type0/Identity-H) with a ToUnicode CMap.
     ///
-    /// `pos_norm` is the left baseline point in normalized displayed-page
-    /// coordinates (0..1, top-left origin). `size_pt` is clamped to
-    /// 4..=200 points and `color` channels to 0..=1. Newlines are ignored.
+    /// The font is subset to the glyphs used by this call; if subsetting
+    /// fails, the full font is embedded instead. `pos_norm` is the left
+    /// baseline point in normalized displayed-page coordinates (0..1, top-left
+    /// origin). `size_pt` is clamped to 4..=200 points and `color` channels to
+    /// 0..=1. Newlines are ignored.
     pub fn add_text(
         &mut self,
         page: usize,
@@ -1000,12 +1038,46 @@ impl PdfEditSession {
         let blue = finite(color.2, 0.0).clamp(0.0, 1.0);
         let face = Face::parse(NOTO_SANS_REGULAR, 0)
             .map_err(|err| parse_error(format!("embedded font could not be parsed: {err}")))?;
-        let (glyphs, used_glyphs) = map_text_glyphs(&face, text)?;
-        let post_script_name = font_post_script_name(&face);
-        let descriptor_id = self.ensure_text_font_descriptor(&face)?;
-        let cid_font_id =
-            self.build_cid_font(&face, &used_glyphs, descriptor_id, &post_script_name)?;
-        let cmap_entries: Vec<(u16, char)> = used_glyphs
+        let (glyph_old_gids, used_old_glyphs) = map_text_glyphs(&face, text)?;
+
+        let fallback_glyph = face.glyph_index('?').map(|glyph| glyph.0);
+        let mut remapper = GlyphRemapper::new();
+        remapper.remap(0);
+        if let Some(fallback) = fallback_glyph {
+            remapper.remap(fallback);
+        }
+        for old_gid in used_old_glyphs.keys() {
+            remapper.remap(*old_gid);
+        }
+        let (font_data, remapped) = match subsetter::subset(NOTO_SANS_REGULAR, 0, &remapper) {
+            Ok(bytes) if Face::parse(&bytes, 0).is_ok() => (bytes, true),
+            _ => (NOTO_SANS_REGULAR.to_vec(), false),
+        };
+        let new_glyphs: Vec<u16> = glyph_old_gids
+            .iter()
+            .map(|old_gid| map_glyph(remapped, &remapper, *old_gid))
+            .collect();
+        let used_new_glyphs: BTreeMap<u16, char> = used_old_glyphs
+            .iter()
+            .map(|(old_gid, ch)| (map_glyph(remapped, &remapper, *old_gid), *ch))
+            .collect();
+
+        let preferred_face = Face::parse(&font_data, 0).ok();
+        let metrics = match preferred_face.as_ref() {
+            Some(preferred) => font_descriptor_metrics(preferred, &face),
+            None => font_descriptor_metrics(&face, &face),
+        };
+        let post_script_name = metrics.post_script_name.clone();
+        let descriptor_id = self.build_text_font_descriptor(&metrics, &font_data)?;
+        let cid_font_id = self.build_cid_font(
+            &face,
+            &used_old_glyphs,
+            remapped,
+            &remapper,
+            descriptor_id,
+            &post_script_name,
+        )?;
+        let cmap_entries: Vec<(u16, char)> = used_new_glyphs
             .iter()
             .map(|(glyph, ch)| (*glyph, *ch))
             .collect();
@@ -1036,7 +1108,7 @@ impl PdfEditSession {
         let media_box = self.resolve_media_box(page_id)?;
         let rotation = self.page_rotation(page_id)?;
         let (a, b, c, d, e, f) = text_matrix(pos_norm, media_box, rotation);
-        let hex = build_glyph_hex(&glyphs);
+        let hex = build_glyph_hex(&new_glyphs);
         let content = format!(
             "q\n{r} {g} {b_col} rg\nBT\n/{font_name} {size} Tf\n{a} {b} {c} {d} {e} {f} Tm\n<{hex}> Tj\nET\nQ\n",
             r = format_pdf_number(red),
@@ -1106,7 +1178,6 @@ impl PdfEditSession {
             return Err(CoreError::Io(error));
         }
         self.doc = merged;
-        self.text_font_descriptor = None;
         Ok(())
     }
 }

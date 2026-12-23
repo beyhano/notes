@@ -317,6 +317,70 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Reloads the PDF from disk after an external change, preserving the
+    /// current page (clamped to the new page count) and zoom level.
+    pub fn reload(&mut self, pdf_path: PathBuf, workspace_root: PathBuf, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.active_path = Some(pdf_path.clone());
+        self.workspace_root = workspace_root.clone();
+        self.rendered_path = None;
+        self.loading = true;
+        self.failure = None;
+        self.drawing = None;
+        let desired_page = self.page;
+        let dpi = self.dpi;
+        let abs_path = workspace_root.join(&pdf_path);
+        let renderer = self.renderer.clone();
+        let request_path = pdf_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let pages = page_count(&abs_path)?;
+                    let page_count = pages.max(1);
+                    let target = clamp_page(desired_page, page_count);
+                    let rendered = renderer.render_page(&abs_path, target, dpi)?;
+                    Ok::<_, CoreError>((page_count, target, rendered))
+                })
+                .await;
+            this.update(cx, move |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
+                if this.active_path.as_deref() != Some(request_path.as_path()) {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok((page_count, target, rendered)) => {
+                        this.page_count = page_count;
+                        this.page = target;
+                        this.rendered_path = Some(rendered);
+                        this.failure = None;
+                        cx.emit(PdfViewEvent::Loaded {
+                            page: target,
+                            page_count,
+                            dpi: this.dpi,
+                        });
+                    }
+                    Err(err) => {
+                        let failure = PdfFailure::from_core(&err);
+                        let message = format_pdf_error(this.language, &err);
+                        this.page_count = 0;
+                        this.rendered_path = None;
+                        this.failure = Some(failure);
+                        cx.emit(PdfViewEvent::Error(message));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn next_page(&mut self, cx: &mut Context<Self>) {
         if self.page_count == 0 {
             return;

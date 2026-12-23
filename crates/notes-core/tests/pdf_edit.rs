@@ -537,6 +537,7 @@ fn add_text_embeds_type0_font_and_extracts_turkish() {
     let dir = TempDir::new("text");
     let path = dir.file("doc.pdf");
     build_pdf(&path, &[page("P1", 300.0, 500.0)], false);
+    let original_len = fs::metadata(&path).unwrap().len() as usize;
     let mut session = PdfEditSession::open(&path).unwrap();
     let phrase = "Merhaba Dünya Şğİıöç";
     session
@@ -576,13 +577,32 @@ fn add_text_embeds_type0_font_and_extracts_turkish() {
         .unwrap();
     let font_stream = doc.get_object(file_id).unwrap().as_stream().unwrap();
     let font_bytes = font_stream.get_plain_content().unwrap();
-    assert!(font_bytes.len() > 100_000, "full TTF should be embedded");
+    assert!(
+        font_bytes.len() < 60_000,
+        "subset font should be much smaller than the 621 KB source, got {} bytes",
+        font_bytes.len()
+    );
+    assert!(
+        font_bytes.len() < 621_572,
+        "subset font should be smaller than the full Noto Sans"
+    );
+    assert!(
+        font_bytes.len() > 500,
+        "subset font should still contain the used glyphs, got {} bytes",
+        font_bytes.len()
+    );
     assert!(
         font_bytes.starts_with(&[0x00, 0x01, 0x00, 0x00])
             || font_bytes.starts_with(b"OTTO")
             || font_bytes.starts_with(b"true")
             || font_bytes.starts_with(b"ttcf"),
         "FontFile2 should start with TrueType/OpenType magic"
+    );
+    let saved_len = fs::metadata(&path).unwrap().len() as usize;
+    assert!(
+        saved_len.saturating_sub(original_len) < 100_000,
+        "a short text stamp should add well under 100 KB, added {} bytes",
+        saved_len.saturating_sub(original_len)
     );
 
     let cmap_id = font.get(b"ToUnicode").unwrap().as_reference().unwrap();
@@ -619,7 +639,7 @@ fn add_text_embeds_type0_font_and_extracts_turkish() {
 }
 
 #[test]
-fn multiple_add_text_calls_share_descriptor_and_extract_both() {
+fn multiple_add_text_calls_create_independent_subsets_and_extract_both() {
     let dir = TempDir::new("text-multiple");
     let path = dir.file("doc.pdf");
     build_pdf(&path, &[page("P1", 300.0, 500.0)], false);
@@ -640,15 +660,38 @@ fn multiple_add_text_calls_share_descriptor_and_extract_both() {
         .collect();
     assert_eq!(text_fonts.len(), 2);
     let mut descriptors = Vec::new();
+    let mut font_file_ids = Vec::new();
     for (_, font_id) in &text_fonts {
         let font = doc.get_dictionary(*font_id).unwrap();
         let cid_id = font.get(b"DescendantFonts").unwrap().as_array().unwrap()[0]
             .as_reference()
             .unwrap();
         let cid = doc.get_dictionary(cid_id).unwrap();
-        descriptors.push(cid.get(b"FontDescriptor").unwrap().as_reference().unwrap());
+        let descriptor_id = cid.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+        descriptors.push(descriptor_id);
+        let descriptor = doc.get_dictionary(descriptor_id).unwrap();
+        let file_id = descriptor
+            .get(b"FontFile2")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        font_file_ids.push(file_id);
+        let font_stream = doc.get_object(file_id).unwrap().as_stream().unwrap();
+        let font_bytes = font_stream.get_plain_content().unwrap();
+        assert!(
+            font_bytes.len() < 60_000,
+            "each stamp should get its own small subset, got {} bytes",
+            font_bytes.len()
+        );
     }
-    assert_eq!(descriptors[0], descriptors[1]);
+    assert_ne!(
+        descriptors[0], descriptors[1],
+        "each text stamp should own its subset descriptor"
+    );
+    assert_ne!(
+        font_file_ids[0], font_file_ids[1],
+        "each text stamp should own its subset font stream"
+    );
 
     let content = page_content(&doc, 1);
     assert!(content.contains("/NotesText0 12 Tf"));
@@ -660,6 +703,11 @@ fn multiple_add_text_calls_share_descriptor_and_extract_both() {
         assert!(text.contains("Birinci metin"), "got: {text:?}");
         assert!(text.contains("İkinci metin"), "got: {text:?}");
     }
+    let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&path, 1, 72)
+        .expect("multi-stamp PDF should render");
+    let png = fs::read(rendered).expect("read rendered PNG");
+    assert_eq!(&png[..4], b"\x89PNG");
 }
 
 #[test]

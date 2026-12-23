@@ -14,6 +14,7 @@ mod search_ui;
 mod tabs;
 mod theme;
 mod tree;
+mod watcher;
 
 use gpui::{
     App, AppContext, Bounds, QuitMode, SharedString, TaskExt, TitlebarOptions, WindowBounds,
