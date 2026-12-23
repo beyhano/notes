@@ -140,12 +140,17 @@ fn supports_office_visual_preview(kind: FileKind) -> bool {
     matches!(kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx)
 }
 
-fn office_visual_request_label_key(pending: bool) -> TextKey {
-    if pending {
-        TextKey::OfficeVisualRendering
-    } else {
-        TextKey::OfficeVisualPreview
-    }
+fn should_start_office_conversion(
+    kind: FileKind,
+    tab_path: &Path,
+    active_source: Option<&Path>,
+    pending: Option<&Path>,
+    failed: Option<&Path>,
+) -> bool {
+    supports_office_visual_preview(kind)
+        && active_source != Some(tab_path)
+        && pending != Some(tab_path)
+        && failed != Some(tab_path)
 }
 
 #[derive(Clone, Debug)]
@@ -288,10 +293,6 @@ impl AppShell {
                     if let Some(source) = visual_source {
                         this.reset_office_visual();
                         this.office_visual_unavailable = Some(source);
-                        if this.last_error.is_none() {
-                            this.status_message =
-                                Some(tr(this.language, TextKey::OfficeVisualFallback).to_string());
-                        }
                         cx.notify();
                         return;
                     }
@@ -761,22 +762,21 @@ impl AppShell {
     }
 
     fn start_office_visual_conversion(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !supports_office_visual_preview(FileKind::from_path(&path)) {
+        let kind = FileKind::from_path(&path);
+        if !should_start_office_conversion(
+            kind,
+            &path,
+            self.office_visual
+                .as_ref()
+                .map(|visual| visual.source.as_path()),
+            self.office_visual_pending.as_deref(),
+            self.office_visual_unavailable.as_deref(),
+        ) {
             return;
         }
         let Some(root) = self.workspace_root() else {
             return;
         };
-        if self
-            .office_visual
-            .as_ref()
-            .is_some_and(|visual| visual.source == path)
-        {
-            return;
-        }
-        if self.office_visual_pending.as_deref() == Some(path.as_path()) {
-            return;
-        }
         self.office_visual_unavailable = None;
         self.office_visual_generation = self.office_visual_generation.wrapping_add(1);
         let generation = self.office_visual_generation;
@@ -812,15 +812,7 @@ impl AppShell {
                     }
                     Err(_) => {
                         this.office_visual = None;
-                        if this.office_visual_unavailable.as_deref() != Some(request_path.as_path())
-                        {
-                            this.office_visual_unavailable = Some(request_path);
-                            if this.last_error.is_none() {
-                                this.status_message = Some(
-                                    tr(this.language, TextKey::OfficeVisualFallback).to_string(),
-                                );
-                            }
-                        }
+                        this.office_visual_unavailable = Some(request_path);
                     }
                 }
                 cx.notify();
@@ -994,17 +986,24 @@ impl AppShell {
                 self.load_html_preview(tab.path.clone(), cx);
             }
             FileKind::Docx | FileKind::Xlsx | FileKind::Pptx => {
-                let visual_active = self
-                    .office_visual
-                    .as_ref()
-                    .is_some_and(|visual| visual.source == tab.path);
+                let visual_active = office_visual_tab_matches(
+                    tab.kind,
+                    &tab.path,
+                    self.office_visual
+                        .as_ref()
+                        .map(|visual| visual.source.as_path()),
+                );
                 let visual_pending =
                     self.office_visual_pending.as_deref() == Some(tab.path.as_path());
-                if !visual_active && !visual_pending {
+                let visual_failed =
+                    self.office_visual_unavailable.as_deref() == Some(tab.path.as_path());
+                if !visual_active && !visual_pending && !visual_failed {
                     self.reset_office_visual();
+                    self.office_visual_unavailable = None;
                     self.clear_pdf_view(cx);
                 }
                 self.load_office_preview(tab.path.clone(), tab.kind, cx);
+                self.start_office_visual_conversion(tab.path.clone(), cx);
             }
             FileKind::Csv => {
                 self.reset_office_visual();
@@ -3478,58 +3477,6 @@ impl AppShell {
         }
     }
 
-    fn on_office_visual_click(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .filter(|tab| supports_office_visual_preview(tab.kind))
-            .map(|tab| tab.path.clone())
-        else {
-            return;
-        };
-        if self.office_visual_pending.as_deref() == Some(path.as_path()) {
-            return;
-        }
-        if self
-            .office_visual
-            .as_ref()
-            .is_some_and(|visual| visual.source == path)
-        {
-            return;
-        }
-        self.office_visual_unavailable = None;
-        self.start_office_visual_conversion(path, cx);
-        cx.notify();
-    }
-
-    fn on_office_structural_click(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        if !supports_office_visual_preview(tab.kind) {
-            return;
-        }
-        self.reset_office_visual();
-        self.office_visual_unavailable = None;
-        self.clear_pdf_view(cx);
-        self.load_office_preview(tab.path, tab.kind, cx);
-        cx.notify();
-    }
-
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tabs::next_tab(&self.tabs, self.active_tab);
         self.context_menu = None;
@@ -4695,39 +4642,6 @@ fn format_button(
         }))
 }
 
-fn office_preview_button(
-    id: &'static str,
-    label: String,
-    enabled: bool,
-    theme: Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let button = div()
-        .id(id)
-        .flex_shrink_0()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .bg(if enabled {
-            theme.hover_bg
-        } else {
-            theme.sidebar_bg
-        })
-        .text_color(if enabled {
-            theme.text
-        } else {
-            theme.muted_text
-        })
-        .child(label);
-    button.when(enabled, move |element| {
-        element
-            .cursor_pointer()
-            .hover(move |style| style.bg(theme.selection))
-            .on_click(on_click)
-    })
-}
-
 fn sync_status_message(language: Language, status: &SyncStatus) -> String {
     if !status.is_repo {
         return tr(language, TextKey::SyncStatusNotRepo).to_string();
@@ -5198,7 +5112,7 @@ impl Render for AppShell {
                         .as_ref()
                         .map(|visual| visual.source.as_path()),
                 );
-                if tab.kind == FileKind::Pdf {
+                if tab.kind == FileKind::Pdf || show_office_visual {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()
@@ -5206,84 +5120,14 @@ impl Render for AppShell {
                             .w_full()
                             .child(self.pdf_view.clone()),
                     )
-                } else if show_office_visual {
-                    let structural_label =
-                        tr(self.language, TextKey::OfficeVisualStructural).to_string();
-                    content_base
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .id("office-structural-bar")
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .bg(theme.sidebar_bg)
-                                .border_b_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .child(office_preview_button(
-                                    "office-structural-toggle",
-                                    structural_label,
-                                    true,
-                                    theme,
-                                    cx.listener(Self::on_office_structural_click),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .child(self.pdf_view.clone()),
-                        )
-                } else if matches!(tab.kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx) {
-                    let visual_pending =
-                        self.office_visual_pending.as_deref() == Some(tab.path.as_path());
-                    let visual_unavailable = !visual_pending
-                        && self.office_visual_unavailable.as_deref() == Some(tab.path.as_path());
-                    let visual_label = tr(
-                        self.language,
-                        office_visual_request_label_key(visual_pending),
-                    )
-                    .to_string();
-                    let visual_bar = div()
-                        .id("office-visual-bar")
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .bg(theme.sidebar_bg)
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .child(office_preview_button(
-                            "office-visual-toggle",
-                            visual_label,
-                            !visual_pending,
-                            theme,
-                            cx.listener(Self::on_office_visual_click),
-                        ))
-                        .children(visual_unavailable.then(|| {
-                            div()
-                                .text_color(theme.muted_text)
-                                .child(tr(self.language, TextKey::OfficeVisualFallback))
-                        }));
-                    content_base.flex().flex_col().child(visual_bar).child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .child(self.preview.clone()),
-                    )
-                } else if matches!(tab.kind, FileKind::Html | FileKind::Csv) {
+                } else if matches!(
+                    tab.kind,
+                    FileKind::Docx
+                        | FileKind::Xlsx
+                        | FileKind::Pptx
+                        | FileKind::Html
+                        | FileKind::Csv
+                ) {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()
@@ -5690,39 +5534,57 @@ mod tests {
     }
 
     #[test]
-    fn office_visual_button_labels_are_explicit_and_localized() {
-        assert_eq!(
-            office_visual_request_label_key(false),
-            TextKey::OfficeVisualPreview
-        );
-        assert_eq!(
-            office_visual_request_label_key(true),
-            TextKey::OfficeVisualRendering
-        );
-        assert_eq!(
-            tr(Language::English, TextKey::OfficeVisualPreview),
-            "Visual Preview"
-        );
-        assert_eq!(
-            tr(Language::Turkish, TextKey::OfficeVisualPreview),
-            "Görsel Önizleme"
-        );
-        assert_eq!(
-            tr(Language::German, TextKey::OfficeVisualPreview),
-            "Visuelle Vorschau"
-        );
-        assert_eq!(
-            tr(Language::English, TextKey::OfficeVisualStructural),
-            "Structural Preview"
-        );
-        assert_eq!(
-            tr(Language::Turkish, TextKey::OfficeVisualStructural),
-            "Yapısal Önizleme"
-        );
-        assert_eq!(
-            tr(Language::German, TextKey::OfficeVisualStructural),
-            "Strukturvorschau"
-        );
+    fn office_conversion_starts_automatically_once_per_active_tab_state() {
+        let path = Path::new("docs/report.docx");
+        assert!(should_start_office_conversion(
+            FileKind::Docx,
+            path,
+            None,
+            None,
+            None
+        ));
+        assert!(should_start_office_conversion(
+            FileKind::Xlsx,
+            Path::new("book.xlsx"),
+            Some(Path::new("docs/report.docx")),
+            None,
+            None
+        ));
+        assert!(!should_start_office_conversion(
+            FileKind::Docx,
+            path,
+            Some(path),
+            None,
+            None
+        ));
+        assert!(!should_start_office_conversion(
+            FileKind::Docx,
+            path,
+            None,
+            Some(path),
+            None
+        ));
+        assert!(!should_start_office_conversion(
+            FileKind::Docx,
+            path,
+            None,
+            None,
+            Some(path)
+        ));
+        assert!(!should_start_office_conversion(
+            FileKind::Csv,
+            Path::new("data.csv"),
+            None,
+            None,
+            None
+        ));
+        assert!(!should_start_office_conversion(
+            FileKind::Pdf,
+            Path::new("doc.pdf"),
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]

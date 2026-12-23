@@ -229,10 +229,6 @@ pub enum TextKey {
     PlaceholderHtmlUnavailable,
     PlaceholderPdfUnavailable,
     PlaceholderOfficeUnavailable,
-    OfficeVisualFallback,
-    OfficeVisualPreview,
-    OfficeVisualStructural,
-    OfficeVisualRendering,
     PdfRotateLeft,
     PdfRotateRight,
     PdfMoveUp,
@@ -1260,28 +1256,6 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Belge önizlemesi kullanılamıyor.",
             Language::German => "Dokumentvorschau nicht verfügbar.",
         },
-        TextKey::OfficeVisualFallback => match lang {
-            Language::English => "Visual preview unavailable — showing structural preview",
-            Language::Turkish => "Görsel önizleme kullanılamıyor — yapısal önizleme gösteriliyor",
-            Language::German => {
-                "Visuelle Vorschau nicht verfügbar – Strukturvorschau wird angezeigt"
-            }
-        },
-        TextKey::OfficeVisualPreview => match lang {
-            Language::English => "Visual Preview",
-            Language::Turkish => "Görsel Önizleme",
-            Language::German => "Visuelle Vorschau",
-        },
-        TextKey::OfficeVisualStructural => match lang {
-            Language::English => "Structural Preview",
-            Language::Turkish => "Yapısal Önizleme",
-            Language::German => "Strukturvorschau",
-        },
-        TextKey::OfficeVisualRendering => match lang {
-            Language::English => "Rendering visual preview…",
-            Language::Turkish => "Görsel önizleme oluşturuluyor…",
-            Language::German => "Visuelle Vorschau wird gerendert…",
-        },
         TextKey::PdfRotateLeft => match lang {
             Language::English => "Rotate Left",
             Language::Turkish => "Sola Döndür",
@@ -1949,10 +1923,6 @@ mod tests {
         TextKey::PlaceholderHtmlUnavailable,
         TextKey::PlaceholderPdfUnavailable,
         TextKey::PlaceholderOfficeUnavailable,
-        TextKey::OfficeVisualFallback,
-        TextKey::OfficeVisualPreview,
-        TextKey::OfficeVisualStructural,
-        TextKey::OfficeVisualRendering,
         TextKey::PdfRotateLeft,
         TextKey::PdfRotateRight,
         TextKey::PdfMoveUp,
@@ -2125,35 +2095,6 @@ mod tests {
         assert_eq!(
             tr(Language::German, TextKey::SyncStatusNotRepo),
             "Kein Git-Repository"
-        );
-        assert!(
-            tr(Language::English, TextKey::OfficeVisualFallback).contains("structural preview")
-        );
-        assert!(tr(Language::Turkish, TextKey::OfficeVisualFallback).contains("yapısal önizleme"));
-        assert!(tr(Language::German, TextKey::OfficeVisualFallback).contains("Strukturvorschau"));
-        assert_eq!(
-            tr(Language::English, TextKey::OfficeVisualPreview),
-            "Visual Preview"
-        );
-        assert_eq!(
-            tr(Language::Turkish, TextKey::OfficeVisualPreview),
-            "Görsel Önizleme"
-        );
-        assert_eq!(
-            tr(Language::German, TextKey::OfficeVisualPreview),
-            "Visuelle Vorschau"
-        );
-        assert_eq!(
-            tr(Language::English, TextKey::OfficeVisualStructural),
-            "Structural Preview"
-        );
-        assert_eq!(
-            tr(Language::Turkish, TextKey::OfficeVisualStructural),
-            "Yapısal Önizleme"
-        );
-        assert_eq!(
-            tr(Language::German, TextKey::OfficeVisualStructural),
-            "Strukturvorschau"
         );
     }
 
