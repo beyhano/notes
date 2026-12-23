@@ -836,13 +836,18 @@ fn word_table_block(table: &WordTable, budget: &mut usize) -> Option<Block> {
         .map(|(_, spans)| spans.iter().map(|&span| usize::from(span)).sum::<usize>())
         .max()
         .unwrap_or(0);
+    let first_row_header = table.rows.first().is_some_and(|row| row.props.header);
     let first_row_unit_spans = rows
         .first()
         .is_some_and(|(_, spans)| spans.iter().all(|&span| span == 1));
     let first_row_matches_columns = rows
         .first()
         .is_some_and(|(cells, _)| cells.len() == columns);
-    let use_header = first_row_unit_spans && first_row_matches_columns && columns > 0;
+    // Word's real header flag (`w:tblHeader` → `RowProps::header`) decides
+    // whether the first row is a header; a plain, full-width layout matching
+    // the table columns is still required so merged section rows stay body rows.
+    let use_header =
+        first_row_header && first_row_unit_spans && first_row_matches_columns && columns > 0;
     if use_header {
         let (headers, header_spans) = rows.remove(0);
         let (row_cells, row_spans) = rows.into_iter().unzip();
@@ -927,7 +932,9 @@ fn convert_word_document(word_doc: &WordDocument) -> Document {
 /// headers/footers, notes, and comments are not rendered; tracked deletions
 /// are skipped. Horizontal cell spans are preserved, vertical merges are kept
 /// as rectangular continuation cells, and frame-positioned paragraphs remain
-/// normal paragraphs rather than headings.
+/// normal paragraphs rather than headings. A first table row becomes the IR
+/// table header only when Word's header-row flag (`w:tblHeader`, exposed as
+/// `RowProps::header`) is set and the row has a plain full-width layout.
 pub fn parse_docx(bytes: &[u8]) -> Result<Document> {
     match craft_docx::read(bytes) {
         Ok(word_doc) => Ok(convert_word_document(&word_doc)),

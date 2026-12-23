@@ -10,6 +10,7 @@ pub mod export;
 pub mod html;
 pub mod markdown;
 pub mod office;
+pub mod office_preview;
 pub mod pdf;
 pub mod pdf_edit;
 pub mod sync;
@@ -27,6 +28,9 @@ pub use html::parse_html;
 pub use markdown::parse_markdown;
 pub use office::{
     TR_TR, parse_docx, parse_pptx, parse_xlsx, parse_xlsx_with_region, xlsx_region_for_language,
+};
+pub use office_preview::{
+    convert_office_to_pdf, convert_office_to_pdf_with_tool, office_visual_preview_available,
 };
 pub use pdf::{
     DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfRenderer, build_pdftoppm_args, cache_key, clamp_dpi,

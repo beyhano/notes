@@ -229,6 +229,7 @@ pub enum TextKey {
     PlaceholderHtmlUnavailable,
     PlaceholderPdfUnavailable,
     PlaceholderOfficeUnavailable,
+    OfficeVisualFallback,
     PdfRotateLeft,
     PdfRotateRight,
     PdfMoveUp,
@@ -1256,6 +1257,13 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Belge önizlemesi kullanılamıyor.",
             Language::German => "Dokumentvorschau nicht verfügbar.",
         },
+        TextKey::OfficeVisualFallback => match lang {
+            Language::English => "Visual preview unavailable — showing structural preview",
+            Language::Turkish => "Görsel önizleme kullanılamıyor — yapısal önizleme gösteriliyor",
+            Language::German => {
+                "Visuelle Vorschau nicht verfügbar – Strukturvorschau wird angezeigt"
+            }
+        },
         TextKey::PdfRotateLeft => match lang {
             Language::English => "Rotate Left",
             Language::Turkish => "Sola Döndür",
@@ -1923,6 +1931,7 @@ mod tests {
         TextKey::PlaceholderHtmlUnavailable,
         TextKey::PlaceholderPdfUnavailable,
         TextKey::PlaceholderOfficeUnavailable,
+        TextKey::OfficeVisualFallback,
         TextKey::PdfRotateLeft,
         TextKey::PdfRotateRight,
         TextKey::PdfMoveUp,
@@ -2096,6 +2105,11 @@ mod tests {
             tr(Language::German, TextKey::SyncStatusNotRepo),
             "Kein Git-Repository"
         );
+        assert!(
+            tr(Language::English, TextKey::OfficeVisualFallback).contains("structural preview")
+        );
+        assert!(tr(Language::Turkish, TextKey::OfficeVisualFallback).contains("yapısal önizleme"));
+        assert!(tr(Language::German, TextKey::OfficeVisualFallback).contains("Strukturvorschau"));
     }
 
     #[test]

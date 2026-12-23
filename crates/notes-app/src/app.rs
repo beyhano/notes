@@ -18,9 +18,9 @@ use gpui::{
 };
 use notes_core::{
     Block, CoreError, Document, ExportOptions, GitSync, Inline, SearchHit, SyncStatus, Workspace,
-    document_to_csv, document_to_docx, document_to_pdf_with_options, document_to_pptx,
-    document_to_xlsx, parse_csv, parse_docx, parse_html, parse_markdown, parse_pptx,
-    parse_xlsx_with_region, xlsx_region_for_language,
+    convert_office_to_pdf, document_to_csv, document_to_docx, document_to_pdf_with_options,
+    document_to_pptx, document_to_xlsx, parse_csv, parse_docx, parse_html, parse_markdown,
+    parse_pptx, parse_xlsx_with_region, xlsx_region_for_language,
 };
 
 use crate::config::{
@@ -124,6 +124,22 @@ fn apply_preview_drag(start_ratio: f32, delta_x: f32, available_width: f32) -> f
     clamp_preview_ratio(start + delta_x / available_width)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfficeVisualState {
+    /// Workspace-relative source document path.
+    source: PathBuf,
+    /// Absolute cached PDF produced by LibreOffice.
+    pdf_path: PathBuf,
+}
+
+fn office_visual_tab_matches(kind: FileKind, tab_path: &Path, source: Option<&Path>) -> bool {
+    matches!(kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx) && source == Some(tab_path)
+}
+
+fn supports_office_visual_preview(kind: FileKind) -> bool {
+    matches!(kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx)
+}
+
 #[derive(Clone, Debug)]
 enum Modal {
     NewFile {
@@ -176,6 +192,10 @@ pub struct AppShell {
     pdf_view: Entity<PdfView>,
     preview_generation: u64,
     preview_path: Option<PathBuf>,
+    office_visual: Option<OfficeVisualState>,
+    office_visual_pending: Option<PathBuf>,
+    office_visual_unavailable: Option<PathBuf>,
+    office_visual_generation: u64,
     markdown_requested: HashMap<PathBuf, String>,
     markdown_documents: HashMap<PathBuf, (String, Document)>,
     html_cache: HashMap<PathBuf, Result<Document, String>>,
@@ -250,8 +270,23 @@ impl AppShell {
         let pdf_subscription = cx.subscribe_in(
             &pdf_view,
             window,
-            |this, _pdf_view, event: &PdfViewEvent, window, cx| match event {
+            |this, pdf_view, event: &PdfViewEvent, window, cx| match event {
                 PdfViewEvent::Error(message) => {
+                    let visual_source = this
+                        .office_visual
+                        .as_ref()
+                        .map(|visual| visual.source.clone())
+                        .filter(|source| this.active_path().as_deref() == Some(source.as_path()));
+                    if let Some(source) = visual_source {
+                        this.reset_office_visual();
+                        this.office_visual_unavailable = Some(source);
+                        if this.last_error.is_none() {
+                            this.status_message =
+                                Some(tr(this.language, TextKey::OfficeVisualFallback).to_string());
+                        }
+                        cx.notify();
+                        return;
+                    }
                     this.pdf_error = Some(message.clone());
                     this.last_error = Some(message.clone());
                     cx.notify();
@@ -265,6 +300,9 @@ impl AppShell {
                     cx.notify();
                 }
                 PdfViewEvent::RequestDeletePage { path, page } => {
+                    if pdf_view.read(cx).is_read_only() {
+                        return;
+                    }
                     if this.modal.is_none() && this.palette_input.is_none() {
                         this.open_confirm_modal(
                             Modal::DeletePdfPage {
@@ -277,11 +315,17 @@ impl AppShell {
                     }
                 }
                 PdfViewEvent::RequestMerge { path } => {
+                    if pdf_view.read(cx).is_read_only() {
+                        return;
+                    }
                     if this.modal.is_none() && this.palette_input.is_none() {
                         this.open_pdf_merge_dialog(path.clone(), window, cx);
                     }
                 }
                 PdfViewEvent::RequestNote { path, page, x, y } => {
+                    if pdf_view.read(cx).is_read_only() {
+                        return;
+                    }
                     if this.modal.is_none() && this.palette_input.is_none() {
                         this.open_text_modal(
                             Modal::PdfNote {
@@ -297,6 +341,9 @@ impl AppShell {
                     }
                 }
                 PdfViewEvent::RequestText { path, page, x, y } => {
+                    if pdf_view.read(cx).is_read_only() {
+                        return;
+                    }
                     if this.modal.is_none() && this.palette_input.is_none() {
                         this.open_text_modal(
                             Modal::PdfText {
@@ -312,6 +359,9 @@ impl AppShell {
                     }
                 }
                 PdfViewEvent::Edited(message) => {
+                    if pdf_view.read(cx).is_read_only() {
+                        return;
+                    }
                     this.pdf_error = None;
                     this.last_error = None;
                     this.status_message = Some(message.clone());
@@ -348,6 +398,10 @@ impl AppShell {
             pdf_view,
             preview_generation: 0,
             preview_path: None,
+            office_visual: None,
+            office_visual_pending: None,
+            office_visual_unavailable: None,
+            office_visual_generation: 0,
             markdown_requested: HashMap::new(),
             markdown_documents: HashMap::new(),
             html_cache: HashMap::new(),
@@ -422,6 +476,8 @@ impl AppShell {
         self.markdown_requested.clear();
         self.markdown_documents.clear();
         self.html_cache.clear();
+        self.reset_office_visual();
+        self.office_visual_unavailable = None;
         self.reset_preview(cx);
         self.clear_pdf_view(cx);
         self.modal = None;
@@ -682,6 +738,84 @@ impl AppShell {
         self.preview.update(cx, |preview, cx| preview.clear(cx));
     }
 
+    fn reset_office_visual(&mut self) {
+        self.office_visual_generation = self.office_visual_generation.wrapping_add(1);
+        self.office_visual = None;
+        self.office_visual_pending = None;
+    }
+
+    fn start_office_visual_conversion(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !supports_office_visual_preview(FileKind::from_path(&path)) {
+            return;
+        }
+        let Some(root) = self.workspace_root() else {
+            return;
+        };
+        if self
+            .office_visual
+            .as_ref()
+            .is_some_and(|visual| visual.source == path)
+        {
+            return;
+        }
+        if self.office_visual_pending.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        if self.office_visual_unavailable.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.office_visual_generation = self.office_visual_generation.wrapping_add(1);
+        let generation = self.office_visual_generation;
+        self.office_visual_pending = Some(path.clone());
+        let source_abs = root.join(&path);
+        let cache_root = std::env::temp_dir().join("notes-office-preview");
+        let request_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { convert_office_to_pdf(&source_abs, &cache_root) })
+                .await;
+            this.update(cx, move |this, cx| {
+                if generation != this.office_visual_generation {
+                    return;
+                }
+                if this.active_path().as_deref() != Some(request_path.as_path()) {
+                    return;
+                }
+                if this.office_visual_pending.as_deref() == Some(request_path.as_path()) {
+                    this.office_visual_pending = None;
+                }
+                match result {
+                    Ok(pdf_path) => {
+                        this.office_visual_unavailable = None;
+                        this.office_visual = Some(OfficeVisualState {
+                            source: request_path.clone(),
+                            pdf_path: pdf_path.clone(),
+                        });
+                        this.pdf_error = None;
+                        this.pdf_view
+                            .update(cx, |view, cx| view.load_absolute_readonly(pdf_path, cx));
+                    }
+                    Err(_) => {
+                        this.office_visual = None;
+                        if this.office_visual_unavailable.as_deref() != Some(request_path.as_path())
+                        {
+                            this.office_visual_unavailable = Some(request_path);
+                            if this.last_error.is_none() {
+                                this.status_message = Some(
+                                    tr(this.language, TextKey::OfficeVisualFallback).to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn handle_markdown_edit(&mut self, path: &Path, content: &str, cx: &mut Context<Self>) {
         let is_active_markdown = self
             .active_tab
@@ -792,6 +926,7 @@ impl AppShell {
 
     fn update_preview_for_active_tab(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.workspace_root() else {
+            self.reset_office_visual();
             self.reset_preview(cx);
             self.clear_pdf_view(cx);
             return;
@@ -801,14 +936,16 @@ impl AppShell {
             .and_then(|index| self.tabs.get(index))
             .cloned()
         else {
+            self.reset_office_visual();
             self.reset_preview(cx);
             self.clear_pdf_view(cx);
             return;
         };
         match tab.kind {
             FileKind::Markdown => {
+                self.reset_office_visual();
                 self.clear_pdf_view(cx);
-                let Some(editor) = self.editors.get(&tab.path) else {
+                let Some(editor) = self.editors.get(&tab.path).cloned() else {
                     self.reset_preview(cx);
                     return;
                 };
@@ -838,14 +975,33 @@ impl AppShell {
                 cx.notify();
             }
             FileKind::Html => {
+                self.reset_office_visual();
                 self.clear_pdf_view(cx);
                 self.load_html_preview(tab.path.clone(), cx);
             }
-            FileKind::Docx | FileKind::Xlsx | FileKind::Pptx | FileKind::Csv => {
+            FileKind::Docx | FileKind::Xlsx | FileKind::Pptx => {
+                let visual_active = self
+                    .office_visual
+                    .as_ref()
+                    .is_some_and(|visual| visual.source == tab.path);
+                let visual_pending =
+                    self.office_visual_pending.as_deref() == Some(tab.path.as_path());
+                if !visual_active && !visual_pending {
+                    self.reset_office_visual();
+                    self.clear_pdf_view(cx);
+                }
+                self.load_office_preview(tab.path.clone(), tab.kind, cx);
+                if !visual_active {
+                    self.start_office_visual_conversion(tab.path.clone(), cx);
+                }
+            }
+            FileKind::Csv => {
+                self.reset_office_visual();
                 self.clear_pdf_view(cx);
                 self.load_office_preview(tab.path.clone(), tab.kind, cx);
             }
             FileKind::Pdf => {
+                self.reset_office_visual();
                 self.reset_preview(cx);
                 self.pdf_view.update(cx, |pdf_view, cx| {
                     pdf_view.load(tab.path.clone(), root, cx);
@@ -853,6 +1009,7 @@ impl AppShell {
                 cx.notify();
             }
             FileKind::Plain => {
+                self.reset_office_visual();
                 self.reset_preview(cx);
                 self.clear_pdf_view(cx);
                 cx.notify();
@@ -1491,6 +1648,19 @@ impl AppShell {
         self.markdown_requested.remove(path);
         self.markdown_documents.remove(path);
         self.html_cache.remove(path);
+        if self
+            .office_visual
+            .as_ref()
+            .is_some_and(|visual| visual.source == path)
+        {
+            self.office_visual = None;
+        }
+        if self.office_visual_pending.as_deref() == Some(path) {
+            self.office_visual_pending = None;
+        }
+        if self.office_visual_unavailable.as_deref() == Some(path) {
+            self.office_visual_unavailable = None;
+        }
     }
 
     fn force_close_tab_paths(
@@ -1960,6 +2130,11 @@ impl AppShell {
                     self.markdown_requested.remove(&tab.path);
                     self.markdown_documents.remove(&tab.path);
                     if active_path.as_deref() == Some(tab.path.as_path()) {
+                        if supports_office_visual_preview(tab.kind) {
+                            self.reset_office_visual();
+                            self.office_visual_unavailable = None;
+                            self.clear_pdf_view(cx);
+                        }
                         self.update_preview_for_active_tab(cx);
                     }
                 }
@@ -3395,7 +3570,7 @@ impl AppShell {
             .active_tab
             .and_then(|index| self.tabs.get(index))
             .is_some_and(|tab| tab.kind == FileKind::Pdf);
-        if !is_pdf {
+        if !is_pdf || self.pdf_view.read(cx).is_read_only() {
             return;
         }
         if self.pdf_view.read(cx).has_selected_stamp() {
@@ -4915,7 +5090,14 @@ impl Render for AppShell {
         let content_base = div().flex_1().min_h(px(0.0)).w_full().bg(theme.editor_bg);
         let content = if let Some(index) = active_tab {
             if let Some(tab) = self.tabs.get(index) {
-                if tab.kind == FileKind::Pdf {
+                let show_office_visual = office_visual_tab_matches(
+                    tab.kind,
+                    &tab.path,
+                    self.office_visual
+                        .as_ref()
+                        .map(|visual| visual.source.as_path()),
+                );
+                if tab.kind == FileKind::Pdf || show_office_visual {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()
@@ -5131,7 +5313,14 @@ impl Render for AppShell {
                         label.push_str(tr(self.language, TextKey::StatusReadOnlySuffix));
                     }
                 }
-                if tab.kind == FileKind::Pdf
+                if (tab.kind == FileKind::Pdf
+                    || office_visual_tab_matches(
+                        tab.kind,
+                        &tab.path,
+                        self.office_visual
+                            .as_ref()
+                            .map(|visual| visual.source.as_path()),
+                    ))
                     && let Some(pdf_status) = self.pdf_view.read(cx).status_label()
                 {
                     label.push_str(&format!(" · {pdf_status}"));
@@ -5291,6 +5480,42 @@ mod tests {
         assert_eq!(apply_preview_drag(0.5, -1000.0, 800.0), 0.15);
         assert_eq!(apply_preview_drag(0.5, 1000.0, 800.0), 0.85);
         assert_eq!(apply_preview_drag(0.5, 100.0, 0.0), 0.5);
+    }
+
+    #[test]
+    fn office_visual_matching_requires_office_kind_and_same_tab_path() {
+        let path = Path::new("docs/report.docx");
+        assert!(office_visual_tab_matches(
+            FileKind::Docx,
+            path,
+            Some(Path::new("docs/report.docx"))
+        ));
+        assert!(office_visual_tab_matches(
+            FileKind::Xlsx,
+            Path::new("book.xlsx"),
+            Some(Path::new("book.xlsx"))
+        ));
+        assert!(office_visual_tab_matches(
+            FileKind::Pptx,
+            Path::new("deck.pptx"),
+            Some(Path::new("deck.pptx"))
+        ));
+        assert!(!office_visual_tab_matches(
+            FileKind::Csv,
+            path,
+            Some(Path::new("docs/report.docx"))
+        ));
+        assert!(!office_visual_tab_matches(
+            FileKind::Docx,
+            path,
+            Some(Path::new("other.docx"))
+        ));
+        assert!(!office_visual_tab_matches(FileKind::Docx, path, None));
+        assert!(supports_office_visual_preview(FileKind::Docx));
+        assert!(supports_office_visual_preview(FileKind::Xlsx));
+        assert!(supports_office_visual_preview(FileKind::Pptx));
+        assert!(!supports_office_visual_preview(FileKind::Csv));
+        assert!(!supports_office_visual_preview(FileKind::Pdf));
     }
 
     #[test]

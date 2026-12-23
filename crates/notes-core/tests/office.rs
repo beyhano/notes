@@ -6,7 +6,7 @@ use craft_pptx::{
     Paragraph as PptxParagraph, PhType, Placeholder, Plain as PptxPlain, Presentation, Run,
     RunProps, Shape, ShapeId, ShapeKind, Slide, SlideId, Table as PptxTable, TextBody,
 };
-use craft_wordmodel::props::{NumRef, TextFrame};
+use craft_wordmodel::props::{NumRef, RowProps, TextFrame};
 use craft_wordmodel::{
     Block as WordBlock, Cell, CharProps, Document as WordDocument, ListKind, Paragraph, Row, Table,
     para_block,
@@ -75,6 +75,7 @@ fn docx_parses_headings_runs_lists_and_tables() {
     <w:p/>
     <w:tbl>
       <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
         <w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc>
         <w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc>
       </w:tr>
@@ -208,6 +209,10 @@ fn docx_craft_path_parses_rich_document_written_by_craft_docx() {
     let table = Table {
         rows: vec![
             Row {
+                props: RowProps {
+                    header: true,
+                    ..Default::default()
+                },
                 cells: vec![Cell::with_text("H1"), Cell::with_text("H2")],
                 ..Default::default()
             },
@@ -368,16 +373,16 @@ fn docx_nested_table_in_cell_is_flattened() {
     assert_eq!(
         document.blocks,
         vec![Block::Table {
-            headers: vec![vec![
+            headers: Vec::new(),
+            rows: vec![vec![vec![
                 text("Outer"),
                 Inline::LineBreak,
                 text("Inner"),
                 Inline::LineBreak,
                 text("After"),
-            ]],
-            rows: Vec::new(),
-            header_spans: vec![1],
-            row_spans: Vec::new(),
+            ]]],
+            header_spans: Vec::new(),
+            row_spans: vec![vec![1]],
         }]
     );
 }
@@ -444,6 +449,62 @@ fn docx_craft_path_preserves_spans_and_ignores_framed_heading_styles() {
                 row_spans: vec![vec![3], vec![1, 2]],
             },
             Block::Paragraph(vec![Inline::Italic(vec![text("Н.М.Кирьянова")])]),
+        ]
+    );
+}
+
+#[test]
+fn docx_table_headers_require_word_header_flag() {
+    let mut word_doc = WordDocument::new();
+    word_doc.body.clear();
+
+    let mut unflagged = Table::default();
+    unflagged.rows.push(Row {
+        cells: vec![Cell::with_text("28 Kasım 2025")],
+        ..Default::default()
+    });
+    unflagged.rows.push(Row {
+        cells: vec![Cell::with_text("Body")],
+        ..Default::default()
+    });
+    word_doc.body.push(Arc::new(WordBlock::Table(unflagged)));
+
+    let mut flagged = Table::default();
+    flagged.rows.push(Row {
+        props: RowProps {
+            header: true,
+            ..Default::default()
+        },
+        cells: vec![Cell::with_text("Name")],
+        ..Default::default()
+    });
+    flagged.rows.push(Row {
+        cells: vec![Cell::with_text("Value")],
+        ..Default::default()
+    });
+    word_doc.body.push(Arc::new(WordBlock::Table(flagged)));
+
+    let bytes = craft_docx::write(&word_doc).expect("craft-docx write");
+    assert!(
+        craft_docx::read(&bytes).is_ok(),
+        "fixture must use craft-docx path"
+    );
+    let document = parse_docx(&bytes).unwrap();
+    assert_eq!(
+        document.blocks,
+        vec![
+            Block::Table {
+                headers: Vec::new(),
+                rows: vec![vec![vec![text("28 Kasım 2025")]], vec![vec![text("Body")]],],
+                header_spans: Vec::new(),
+                row_spans: vec![vec![1], vec![1]],
+            },
+            Block::Table {
+                headers: vec![vec![text("Name")]],
+                rows: vec![vec![vec![text("Value")]]],
+                header_spans: vec![1],
+                row_spans: vec![vec![1]],
+            },
         ]
     );
 }

@@ -209,6 +209,10 @@ impl EventEmitter<PdfViewEvent> for PdfView {}
 pub struct PdfView {
     active_path: Option<PathBuf>,
     workspace_root: PathBuf,
+    /// When true the PDF is an absolute external preview (for example an
+    /// Office document rendered to a cached PDF): no editing/stamps and no
+    /// workspace-relative writes.
+    read_only: bool,
     page: usize,
     page_count: usize,
     dpi: u32,
@@ -231,6 +235,7 @@ impl PdfView {
         Self {
             active_path: None,
             workspace_root: PathBuf::new(),
+            read_only: false,
             page: 1,
             page_count: 0,
             dpi: DEFAULT_DPI,
@@ -254,9 +259,17 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Returns whether the view is showing a read-only rendered preview (no
+    /// page edits, annotations, stamps, or edit events).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
-        if let Some(failure) = &self.failure {
+        if !self.read_only
+            && let Some(failure) = &self.failure
+        {
             cx.emit(PdfViewEvent::Error(failure.format(language)));
         }
         cx.notify();
@@ -266,6 +279,7 @@ impl PdfView {
         self.generation = self.generation.wrapping_add(1);
         self.active_path = None;
         self.workspace_root.clear();
+        self.read_only = false;
         self.page = 1;
         self.page_count = 0;
         self.dpi = DEFAULT_DPI;
@@ -284,7 +298,25 @@ impl PdfView {
     /// Loads a workspace-relative PDF path, resetting navigation/zoom and
     /// asynchronously fetching the page count and rendering page 1.
     pub fn load(&mut self, pdf_path: PathBuf, workspace_root: PathBuf, cx: &mut Context<Self>) {
+        self.load_pdf(pdf_path, workspace_root, false, cx);
+    }
+
+    /// Loads an absolute PDF path read-only (for example a converted Office
+    /// document preview). Page navigation and zoom stay available, while all
+    /// editing, annotation, text-stamp, and edit-event paths are disabled.
+    pub fn load_absolute_readonly(&mut self, pdf_path: PathBuf, cx: &mut Context<Self>) {
+        self.load_pdf(pdf_path, PathBuf::new(), true, cx);
+    }
+
+    fn load_pdf(
+        &mut self,
+        pdf_path: PathBuf,
+        workspace_root: PathBuf,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_path.as_deref() == Some(pdf_path.as_path())
+            && self.read_only == read_only
             && (self.loading || (self.page_count > 0 && self.failure.is_none()))
         {
             cx.notify();
@@ -295,6 +327,7 @@ impl PdfView {
         let generation = self.generation;
         self.active_path = Some(pdf_path.clone());
         self.workspace_root = workspace_root.clone();
+        self.read_only = read_only;
         self.page = 1;
         self.page_count = 0;
         self.dpi = DEFAULT_DPI;
@@ -308,7 +341,11 @@ impl PdfView {
         self.stamp_drag = None;
         cx.emit(PdfViewEvent::Cleared);
 
-        let abs_path = workspace_root.join(&pdf_path);
+        let abs_path = if read_only {
+            pdf_path.clone()
+        } else {
+            workspace_root.join(&pdf_path)
+        };
         let renderer = self.renderer.clone();
         let dpi = self.dpi;
         let request_path = pdf_path.clone();
@@ -318,7 +355,11 @@ impl PdfView {
                 .spawn(async move {
                     let pages = page_count(&abs_path)?;
                     let rendered = renderer.render_page(&abs_path, 1, dpi)?;
-                    let stamps = read_page_text_stamps(&abs_path, 1);
+                    let stamps = if read_only {
+                        Vec::new()
+                    } else {
+                        read_page_text_stamps(&abs_path, 1)
+                    };
                     Ok::<_, CoreError>((pages, rendered, stamps))
                 })
                 .await;
@@ -373,6 +414,7 @@ impl PdfView {
         let generation = self.generation;
         self.active_path = Some(pdf_path.clone());
         self.workspace_root = workspace_root.clone();
+        self.read_only = false;
         self.rendered_path = None;
         self.loading = true;
         self.failure = None;
@@ -534,6 +576,9 @@ impl PdfView {
     }
 
     fn select_tool(&mut self, tool: PdfTool, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.tool = tool;
         self.drawing = None;
         if tool != PdfTool::Select {
@@ -554,6 +599,9 @@ impl PdfView {
             usize,
         ) -> notes_core::Result<(usize, Option<usize>, TextKey)>,
     {
+        if self.read_only {
+            return false;
+        }
         let Some(pdf_path) = self.active_path.clone() else {
             return false;
         };
@@ -751,6 +799,9 @@ impl PdfView {
 
     /// Deletes the currently selected text stamp, if any.
     pub fn delete_selected_stamp(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(id) = self.selected_stamp else {
             return;
         };
@@ -776,6 +827,9 @@ impl PdfView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some((u, v)) = normalized_pointer(bounds, position) else {
             return;
         };
@@ -852,6 +906,9 @@ impl PdfView {
         dragging: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if let Some(drag) = self.stamp_drag.as_mut() {
             if !dragging {
                 return;
@@ -900,6 +957,9 @@ impl PdfView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if let Some(drag) = self.stamp_drag.take() {
             let final_pos = match normalized_pointer(bounds, position) {
                 Some((u, v)) => (
@@ -1047,7 +1107,12 @@ impl PdfView {
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let abs_path = self.workspace_root.join(&pdf_path);
+        let read_only = self.read_only;
+        let abs_path = if read_only {
+            pdf_path.clone()
+        } else {
+            self.workspace_root.join(&pdf_path)
+        };
         let renderer = self.renderer.clone();
         let page = self.page;
         let dpi = self.dpi;
@@ -1059,7 +1124,11 @@ impl PdfView {
                 .background_executor()
                 .spawn(async move {
                     let rendered = renderer.render_page(&abs_path, page, dpi);
-                    let stamps = read_page_text_stamps(&abs_path, page);
+                    let stamps = if read_only {
+                        Vec::new()
+                    } else {
+                        read_page_text_stamps(&abs_path, page)
+                    };
                     (rendered, stamps)
                 })
                 .await;
@@ -1136,11 +1205,11 @@ impl PdfView {
         let can_next = has_pdf && self.page < self.page_count;
         let can_zoom_out = has_pdf && self.dpi > MIN_DPI;
         let can_zoom_in = has_pdf && self.dpi < MAX_DPI;
-        let can_edit = has_pdf && !self.loading;
+        let can_edit = edit_controls_available(has_pdf, self.loading, self.read_only);
         let can_move_up = can_edit && self.page > 1;
         let can_move_down = can_edit && self.page < self.page_count;
         let can_delete = can_edit && self.page_count > 1;
-        let can_draw = has_pdf && self.rendered_path.is_some();
+        let can_draw = has_pdf && self.rendered_path.is_some() && !self.read_only;
         let page_label = if self.page_count == 0 {
             tr(self.language, TextKey::PdfPageEmpty).to_string()
         } else {
@@ -1156,7 +1225,7 @@ impl PdfView {
                 .flex_shrink_0()
         };
 
-        div()
+        let toolbar = div()
             .id("pdf-toolbar")
             .w_full()
             .flex()
@@ -1206,7 +1275,11 @@ impl PdfView {
                 can_zoom_in,
                 theme,
                 cx.listener(Self::on_zoom_in_click),
-            ))
+            ));
+        if self.read_only {
+            return toolbar;
+        }
+        toolbar
             .child(separator())
             .child(pdf_edit_button(
                 "pdf-rotate-left",
@@ -1337,6 +1410,11 @@ impl PdfView {
                 cx.listener(Self::on_delete_text_click),
             ))
     }
+}
+
+/// Editing/navigation buttons are only active for a loaded, editable PDF.
+fn edit_controls_available(has_pdf: bool, loading: bool, read_only: bool) -> bool {
+    has_pdf && !loading && !read_only
 }
 
 fn pdf_button(
@@ -1618,11 +1696,11 @@ impl Render for PdfView {
             .size_full();
             div()
                 .relative()
-                .when(self.tool != PdfTool::Select, |element| {
+                .when(self.tool != PdfTool::Select && !self.read_only, |element| {
                     element.cursor(CursorStyle::Crosshair)
                 })
                 .child(image)
-                .child(overlay)
+                .when(!self.read_only, |element| element.child(overlay))
                 .into_any_element()
         } else {
             div()
@@ -1679,6 +1757,14 @@ impl Render for PdfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_mode_hides_edit_controls() {
+        assert!(edit_controls_available(true, false, false));
+        assert!(!edit_controls_available(true, false, true));
+        assert!(!edit_controls_available(true, true, false));
+        assert!(!edit_controls_available(false, false, false));
+    }
 
     #[test]
     fn stamp_hit_testing_uses_padded_rect() {
