@@ -17,9 +17,10 @@ use gpui::{
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{
-    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace, document_to_docx,
-    document_to_pdf_with_options, document_to_pptx, parse_csv, parse_docx, parse_html,
-    parse_markdown, parse_pptx, parse_xlsx_with_region, xlsx_region_for_language,
+    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace, document_to_csv,
+    document_to_docx, document_to_pdf_with_options, document_to_pptx, document_to_xlsx, parse_csv,
+    parse_docx, parse_html, parse_markdown, parse_pptx, parse_xlsx_with_region,
+    xlsx_region_for_language,
 };
 
 use crate::config::{
@@ -1209,6 +1210,24 @@ impl AppShell {
                         cx.notify();
                     }
                 }
+                PaletteAction::ExportActiveXlsx => {
+                    if let Some(path) = self.active_path() {
+                        self.start_export_xlsx(path, window, cx);
+                    } else {
+                        self.last_error =
+                            Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
+                        cx.notify();
+                    }
+                }
+                PaletteAction::ExportActiveCsv => {
+                    if let Some(path) = self.active_path() {
+                        self.start_export_csv(path, window, cx);
+                    } else {
+                        self.last_error =
+                            Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
+                        cx.notify();
+                    }
+                }
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
@@ -1285,6 +1304,14 @@ impl AppShell {
 
     fn start_export_pptx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.start_export(path, ExportFormat::Pptx, window, cx);
+    }
+
+    fn start_export_xlsx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export(path, ExportFormat::Xlsx, window, cx);
+    }
+
+    fn start_export_csv(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export(path, ExportFormat::Csv, window, cx);
     }
 
     fn start_export(
@@ -1379,6 +1406,8 @@ impl AppShell {
                             title.as_deref(),
                             options.base_dir.as_deref(),
                         ),
+                        ExportFormat::Xlsx => document_to_xlsx(&document, title.as_deref()),
+                        ExportFormat::Csv => document_to_csv(&document),
                     }
                     .map_err(|err| err.to_string())?;
                     write_export_atomic(&dest_for_task, &bytes).map_err(|err| err.to_string())?;
@@ -2070,6 +2099,12 @@ impl AppShell {
             ContextAction::ExportPptx => {
                 self.start_export_pptx(primary, window, cx);
             }
+            ContextAction::ExportXlsx => {
+                self.start_export_xlsx(primary, window, cx);
+            }
+            ContextAction::ExportCsv => {
+                self.start_export_csv(primary, window, cx);
+            }
             ContextAction::Open => {
                 if is_dir {
                     if let Some(workspace) = self.workspace.as_ref() {
@@ -2195,6 +2230,12 @@ impl AppShell {
             }
             ContextAction::ExportPptx => {
                 self.start_export_pptx(path, window, cx);
+            }
+            ContextAction::ExportXlsx => {
+                self.start_export_xlsx(path, window, cx);
+            }
+            ContextAction::ExportCsv => {
+                self.start_export_csv(path, window, cx);
             }
             ContextAction::CopyPath => {
                 let path_text = path.display().to_string();
@@ -4273,6 +4314,8 @@ enum ExportFormat {
     Pdf,
     Docx,
     Pptx,
+    Xlsx,
+    Csv,
 }
 
 impl ExportFormat {
@@ -4281,6 +4324,8 @@ impl ExportFormat {
             Self::Pdf => "pdf",
             Self::Docx => "docx",
             Self::Pptx => "pptx",
+            Self::Xlsx => "xlsx",
+            Self::Csv => "csv",
         }
     }
 
@@ -4289,6 +4334,8 @@ impl ExportFormat {
             Self::Pdf => TextKey::ExportFailed,
             Self::Docx => TextKey::ExportDocxFailed,
             Self::Pptx => TextKey::ExportPptxFailed,
+            Self::Xlsx => TextKey::ExportXlsxFailed,
+            Self::Csv => TextKey::ExportCsvFailed,
         }
     }
 
@@ -4297,6 +4344,8 @@ impl ExportFormat {
             Self::Pdf => TextKey::ExportUnsupported,
             Self::Docx => TextKey::ExportDocxUnsupported,
             Self::Pptx => TextKey::ExportPptxUnsupported,
+            Self::Xlsx => TextKey::ExportXlsxUnsupported,
+            Self::Csv => TextKey::ExportCsvUnsupported,
         }
     }
 
@@ -5094,6 +5143,14 @@ mod tests {
             "todo.pptx"
         );
         assert_eq!(
+            ExportFormat::Xlsx.suggested_name(Path::new("notes/todo.md")),
+            "todo.xlsx"
+        );
+        assert_eq!(
+            ExportFormat::Csv.suggested_name(Path::new("notes/todo.md")),
+            "todo.csv"
+        );
+        assert_eq!(
             ExportFormat::Pdf.ensure_extension(PathBuf::from("/tmp/out")),
             PathBuf::from("/tmp/out.pdf")
         );
@@ -5128,6 +5185,30 @@ mod tests {
         assert_eq!(
             ExportFormat::Pptx.ensure_extension(PathBuf::from("/tmp/out.txt")),
             PathBuf::from("/tmp/out.txt.pptx")
+        );
+        assert_eq!(
+            ExportFormat::Xlsx.ensure_extension(PathBuf::from("/tmp/out")),
+            PathBuf::from("/tmp/out.xlsx")
+        );
+        assert_eq!(
+            ExportFormat::Xlsx.ensure_extension(PathBuf::from("/tmp/out.XLSX")),
+            PathBuf::from("/tmp/out.XLSX")
+        );
+        assert_eq!(
+            ExportFormat::Xlsx.ensure_extension(PathBuf::from("/tmp/out.txt")),
+            PathBuf::from("/tmp/out.txt.xlsx")
+        );
+        assert_eq!(
+            ExportFormat::Csv.ensure_extension(PathBuf::from("/tmp/out")),
+            PathBuf::from("/tmp/out.csv")
+        );
+        assert_eq!(
+            ExportFormat::Csv.ensure_extension(PathBuf::from("/tmp/out.CSV")),
+            PathBuf::from("/tmp/out.CSV")
+        );
+        assert_eq!(
+            ExportFormat::Csv.ensure_extension(PathBuf::from("/tmp/out.txt")),
+            PathBuf::from("/tmp/out.txt.csv")
         );
     }
 

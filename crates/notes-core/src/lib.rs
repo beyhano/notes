@@ -18,8 +18,8 @@ pub use csv::{MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_csv};
 pub use document::{Block, Document, Inline};
 pub use error::{CoreError, Result};
 pub use export::{
-    ExportOptions, document_to_docx, document_to_pdf, document_to_pdf_with_options,
-    document_to_pptx,
+    ExportOptions, document_to_csv, document_to_docx, document_to_pdf,
+    document_to_pdf_with_options, document_to_pptx, document_to_xlsx,
 };
 pub use gridcraft_core::Region;
 pub use html::parse_html;

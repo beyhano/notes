@@ -37,6 +37,8 @@ use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dic
 use png::Transformations;
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::document::{Block, Document, Inline, plain_text};
 use crate::error::{CoreError, Result};
@@ -4281,4 +4283,442 @@ pub fn document_to_pptx(
     let mut builder = PptxBuilder::new(title)?;
     builder.convert_blocks(&doc.blocks, PptxBlockContext::default(), 0);
     builder.finish()
+}
+
+// ---------------------------------------------------------------------------
+// XLSX export
+// ---------------------------------------------------------------------------
+
+const MAX_XLSX_SHEETS: usize = 20;
+const MAX_EXPORT_ROWS: usize = 2_000;
+const MAX_EXPORT_COLUMNS: usize = 100;
+const MAX_EXPORT_CELL_CHARS: usize = 32_767;
+const MAX_XLSX_SHEET_NAME_CHARS: usize = 31;
+
+fn cap_cell_text(text: &str) -> String {
+    text.chars().take(MAX_EXPORT_CELL_CHARS).collect()
+}
+
+fn table_rows_capped(headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let header_cells = headers
+        .iter()
+        .take(MAX_EXPORT_COLUMNS)
+        .map(|cell| cap_cell_text(&plain_text(cell)))
+        .collect();
+    out.push(header_cells);
+    for row in rows {
+        if out.len() >= MAX_EXPORT_ROWS {
+            break;
+        }
+        out.push(
+            row.iter()
+                .take(MAX_EXPORT_COLUMNS)
+                .map(|cell| cap_cell_text(&plain_text(cell)))
+                .collect(),
+        );
+    }
+    out
+}
+
+fn normalize_table_rows(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let columns = rows
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_EXPORT_COLUMNS);
+    if columns == 0 {
+        return Vec::new();
+    }
+    for row in &mut rows {
+        row.truncate(columns);
+        row.resize(columns, String::new());
+    }
+    rows
+}
+
+fn collect_text_lines(doc: &Document) -> Vec<String> {
+    fn walk(blocks: &[Block], lines: &mut Vec<String>) {
+        if lines.len() >= MAX_EXPORT_ROWS {
+            return;
+        }
+        for block in blocks {
+            if lines.len() >= MAX_EXPORT_ROWS {
+                return;
+            }
+            match block {
+                Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
+                    lines.push(cap_cell_text(&plain_text(inlines)));
+                }
+                Block::CodeBlock { code, .. } => {
+                    for line in code.lines() {
+                        if lines.len() >= MAX_EXPORT_ROWS {
+                            break;
+                        }
+                        lines.push(cap_cell_text(line));
+                    }
+                }
+                Block::List { items, .. } => {
+                    for item in items {
+                        walk(item, lines);
+                        if lines.len() >= MAX_EXPORT_ROWS {
+                            return;
+                        }
+                    }
+                }
+                Block::BlockQuote(children) => walk(children, lines),
+                Block::Table { .. } | Block::Image { .. } | Block::ThematicBreak => {}
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    walk(&doc.blocks, &mut lines);
+    lines
+}
+
+fn collect_table_sheets(doc: &Document) -> Vec<(Option<String>, Vec<Vec<String>>)> {
+    let mut tables = Vec::new();
+    let mut heading: Option<String> = None;
+    for block in &doc.blocks {
+        match block {
+            Block::Heading { inlines, .. } => {
+                heading = Some(plain_text(inlines));
+            }
+            Block::Table { headers, rows } => {
+                let rows = normalize_table_rows(table_rows_capped(headers, rows));
+                tables.push((heading.clone(), rows));
+            }
+            _ => {}
+        }
+    }
+    tables
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(ch),
+            ch if (ch as u32) < 0x20 => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn column_letters(mut index: usize) -> String {
+    let mut letters = Vec::new();
+    index += 1;
+    while index > 0 {
+        let remainder = (index - 1) % 26;
+        letters.push((b'A' + remainder as u8) as char);
+        index = (index - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+fn sanitize_sheet_name(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '[' | ']' | ':' | '*' | '?' | '/' | '\\' => cleaned.push(' '),
+            ch if ch.is_control() => cleaned.push(' '),
+            other => cleaned.push(other),
+        }
+    }
+    let trimmed = cleaned.trim().trim_matches('\'').trim();
+    let limited: String = trimmed.chars().take(MAX_XLSX_SHEET_NAME_CHARS).collect();
+    let result = limited.trim().trim_matches('\'').trim();
+    if result.is_empty() {
+        fallback.to_string()
+    } else {
+        result.to_string()
+    }
+}
+
+fn unique_sheet_name(base: &str, used: &mut Vec<String>) -> String {
+    let mut candidate = base.to_string();
+    let mut suffix = 2u32;
+    loop {
+        let lower = candidate.to_lowercase();
+        if !used.iter().any(|name| name.to_lowercase() == lower) {
+            used.push(candidate.clone());
+            return candidate;
+        }
+        let suffix_text = format!(" {suffix}");
+        let max_base = MAX_XLSX_SHEET_NAME_CHARS
+            .saturating_sub(suffix_text.chars().count())
+            .max(1);
+        let truncated: String = base.chars().take(max_base).collect();
+        candidate = format!("{}{suffix_text}", truncated.trim_end());
+        suffix += 1;
+    }
+}
+
+fn worksheet_xml(rows: &[Vec<String>], bold_first_row: bool) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    );
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns > 0 && !rows.is_empty() {
+        let mut widths = vec![0usize; columns];
+        for row in rows {
+            for (column, cell) in row.iter().enumerate() {
+                if column < widths.len() {
+                    widths[column] = widths[column].max(cell.chars().count());
+                }
+            }
+        }
+        xml.push_str("<cols>");
+        for (column, width) in widths.iter().enumerate() {
+            let width = ((*width as f64) + 2.0).clamp(8.0, 60.0);
+            let _ = write!(
+                xml,
+                "<col min=\"{}\" max=\"{}\" width=\"{width:.1}\" customWidth=\"1\"/>",
+                column + 1,
+                column + 1
+            );
+        }
+        xml.push_str("</cols>");
+    }
+    xml.push_str("<sheetData>");
+    for (row_index, row) in rows.iter().enumerate() {
+        let row_number = row_index + 1;
+        let _ = write!(xml, "<row r=\"{row_number}\">");
+        for (column_index, cell) in row.iter().enumerate() {
+            if cell.is_empty() {
+                continue;
+            }
+            let reference = format!("{}{}", column_letters(column_index), row_number);
+            let style = if bold_first_row && row_index == 0 {
+                " s=\"1\""
+            } else {
+                ""
+            };
+            let _ = write!(
+                xml,
+                "<c r=\"{reference}\" t=\"inlineStr\"{style}><is><t xml:space=\"preserve\">{}</t></is></c>",
+                xml_escape(cell)
+            );
+        }
+        xml.push_str("</row>");
+    }
+    xml.push_str("</sheetData></worksheet>");
+    xml
+}
+
+const XLSX_STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>\
+<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\
+<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+<cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/></cellXfs>\
+<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\
+</styleSheet>";
+
+fn zip_export_error(err: zip::result::ZipError) -> CoreError {
+    CoreError::Io(std::io::Error::other(err.to_string()))
+}
+
+fn write_zip_entry(
+    writer: &mut ZipWriter<Cursor<Vec<u8>>>,
+    name: &str,
+    content: &str,
+) -> Result<()> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer.start_file(name, options).map_err(zip_export_error)?;
+    writer.write_all(content.as_bytes())?;
+    Ok(())
+}
+
+/// Exports a shared-IR document to a minimal XLSX workbook using inline
+/// strings (no `sharedStrings` part).
+///
+/// Each top-level table becomes a worksheet named from the nearest preceding
+/// heading (sanitized for Excel: at most 31 characters, no `[]:*?/\\`, and
+/// unique names get numeric suffixes) or `SheetN` when no heading applies;
+/// nested tables inside lists or quotes are not exported. The header row of
+/// each table uses the bold style (`cellXfs` index 1), and the first row's
+/// cells also carry inline strings with `xml:space="preserve"`. Documents
+/// without top-level tables produce one `Sheet1` whose rows contain the text
+/// of headings, paragraphs, code lines, list items, and block quotes in
+/// column A; an empty document produces an empty `Sheet1`. Inputs are capped
+/// at 20 sheets, 2,000 rows per sheet (including the header row), 100 columns,
+/// and 32,767 characters per cell. `title` is accepted for API symmetry with
+/// the other exporters. No external tools are required.
+pub fn document_to_xlsx(doc: &Document, _title: Option<&str>) -> Result<Vec<u8>> {
+    let tables = collect_table_sheets(doc);
+    let mut sheets: Vec<(String, Vec<Vec<String>>, bool)> = Vec::new();
+    let mut used_names: Vec<String> = Vec::new();
+    if tables.is_empty() {
+        let rows: Vec<Vec<String>> = collect_text_lines(doc)
+            .into_iter()
+            .map(|line| vec![line])
+            .collect();
+        sheets.push(("Sheet1".to_string(), rows, false));
+    } else {
+        for (index, (heading, rows)) in tables.into_iter().take(MAX_XLSX_SHEETS).enumerate() {
+            let fallback = format!("Sheet{}", index + 1);
+            let base = match heading {
+                Some(text) => sanitize_sheet_name(&text, &fallback),
+                None => fallback,
+            };
+            let name = unique_sheet_name(&base, &mut used_names);
+            sheets.push((name, rows, true));
+        }
+    }
+
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+         <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>",
+    );
+    for index in 0..sheets.len() {
+        let _ = write!(
+            content_types,
+            "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
+            index + 1
+        );
+    }
+    content_types.push_str("</Types>");
+
+    let mut workbook = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>",
+    );
+    for (index, (name, _, _)) in sheets.iter().enumerate() {
+        let _ = write!(
+            workbook,
+            "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+            xml_escape(name),
+            index + 1,
+            index + 1
+        );
+    }
+    workbook.push_str("</sheets></workbook>");
+
+    let mut workbook_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for index in 0..sheets.len() {
+        let _ = write!(
+            workbook_rels,
+            "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
+            index + 1,
+            index + 1
+        );
+    }
+    let _ = write!(
+        workbook_rels,
+        "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>",
+        sheets.len() + 1
+    );
+
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    write_zip_entry(&mut writer, "[Content_Types].xml", &content_types)?;
+    write_zip_entry(&mut writer, "_rels/.rels", root_rels)?;
+    write_zip_entry(&mut writer, "xl/workbook.xml", &workbook)?;
+    write_zip_entry(&mut writer, "xl/_rels/workbook.xml.rels", &workbook_rels)?;
+    write_zip_entry(&mut writer, "xl/styles.xml", XLSX_STYLES_XML)?;
+    for (index, (_, rows, bold_first_row)) in sheets.iter().enumerate() {
+        let xml = worksheet_xml(rows, *bold_first_row);
+        let path = format!("xl/worksheets/sheet{}.xml", index + 1);
+        write_zip_entry(&mut writer, &path, &xml)?;
+    }
+    let cursor = writer.finish().map_err(zip_export_error)?;
+    Ok(cursor.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// CSV export
+// ---------------------------------------------------------------------------
+
+fn csv_field(value: &str) -> String {
+    let needs_quotes = value.contains([',', '"', '\n', '\r']);
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn csv_row_line(row: &[String]) -> String {
+    row.iter()
+        .map(|cell| csv_field(cell))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Exports a shared-IR document to RFC 4180 CSV bytes (UTF-8 with a leading
+/// BOM for Excel compatibility; the BOM is omitted for an empty document).
+///
+/// Each top-level table is written with its header row followed by data rows,
+/// fields quoted when they contain commas, double quotes, CR, or LF (embedded
+/// quotes doubled), records terminated by CRLF, and multiple tables separated
+/// by one empty line. Tables are capped like XLSX export (2,000 rows including
+/// the header, 100 columns, 32,767 characters per cell) and nested tables
+/// inside lists/quotes are ignored. Documents without top-level tables are
+/// written as single-column rows from headings, paragraphs, code lines, list
+/// items, and block quotes. An empty document produces no bytes.
+pub fn document_to_csv(doc: &Document) -> Result<Vec<u8>> {
+    let tables = collect_table_sheets(doc);
+    let mut lines: Vec<String> = Vec::new();
+    if tables.is_empty() {
+        for line in collect_text_lines(doc) {
+            lines.push(csv_field(&line));
+        }
+    } else {
+        let mut first_table = true;
+        for (_, rows) in tables {
+            if rows.is_empty() {
+                continue;
+            }
+            if !first_table {
+                lines.push(String::new());
+            }
+            first_table = false;
+            for row in &rows {
+                lines.push(csv_row_line(row));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut output = String::new();
+    for line in &lines {
+        output.push_str(line);
+        output.push_str("\r\n");
+    }
+    let mut bytes = Vec::with_capacity(3 + output.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(output.as_bytes());
+    Ok(bytes)
 }

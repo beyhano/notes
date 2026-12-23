@@ -272,9 +272,13 @@ pub enum TextKey {
     ExportPdf,
     ExportDocx,
     ExportPptx,
+    ExportXlsx,
+    ExportCsv,
     CommandExportActivePdf,
     CommandExportActiveDocx,
     CommandExportActivePptx,
+    CommandExportActiveXlsx,
+    CommandExportActiveCsv,
     ExportedTo,
     ExportFailed,
     ExportUnsupported,
@@ -282,6 +286,10 @@ pub enum TextKey {
     ExportDocxUnsupported,
     ExportPptxFailed,
     ExportPptxUnsupported,
+    ExportXlsxFailed,
+    ExportXlsxUnsupported,
+    ExportCsvFailed,
+    ExportCsvUnsupported,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1450,6 +1458,16 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "PPTX olarak dışa aktar…",
             Language::German => "Als PPTX exportieren…",
         },
+        TextKey::ExportXlsx => match lang {
+            Language::English => "Export as XLSX…",
+            Language::Turkish => "XLSX olarak dışa aktar…",
+            Language::German => "Als XLSX exportieren…",
+        },
+        TextKey::ExportCsv => match lang {
+            Language::English => "Export as CSV…",
+            Language::Turkish => "CSV olarak dışa aktar…",
+            Language::German => "Als CSV exportieren…",
+        },
         TextKey::CommandExportActivePdf => match lang {
             Language::English => "Export Active File as PDF",
             Language::Turkish => "Etkin Dosyayı PDF Olarak Dışa Aktar",
@@ -1464,6 +1482,16 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "Export Active File as PPTX",
             Language::Turkish => "Etkin Dosyayı PPTX Olarak Dışa Aktar",
             Language::German => "Aktive Datei als PPTX exportieren",
+        },
+        TextKey::CommandExportActiveXlsx => match lang {
+            Language::English => "Export Active File as XLSX",
+            Language::Turkish => "Etkin Dosyayı XLSX Olarak Dışa Aktar",
+            Language::German => "Aktive Datei als XLSX exportieren",
+        },
+        TextKey::CommandExportActiveCsv => match lang {
+            Language::English => "Export Active File as CSV",
+            Language::Turkish => "Etkin Dosyayı CSV Olarak Dışa Aktar",
+            Language::German => "Aktive Datei als CSV exportieren",
         },
         TextKey::ExportedTo => match lang {
             Language::English => "Exported to {0}",
@@ -1499,6 +1527,26 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "This file cannot be exported as PPTX",
             Language::Turkish => "Bu dosya PPTX olarak dışa aktarılamaz",
             Language::German => "Diese Datei kann nicht als PPTX exportiert werden",
+        },
+        TextKey::ExportXlsxFailed => match lang {
+            Language::English => "Could not export XLSX: {0}",
+            Language::Turkish => "XLSX dışa aktarılamadı: {0}",
+            Language::German => "XLSX konnte nicht exportiert werden: {0}",
+        },
+        TextKey::ExportXlsxUnsupported => match lang {
+            Language::English => "This file cannot be exported as XLSX",
+            Language::Turkish => "Bu dosya XLSX olarak dışa aktarılamaz",
+            Language::German => "Diese Datei kann nicht als XLSX exportiert werden",
+        },
+        TextKey::ExportCsvFailed => match lang {
+            Language::English => "Could not export CSV: {0}",
+            Language::Turkish => "CSV dışa aktarılamadı: {0}",
+            Language::German => "CSV konnte nicht exportiert werden: {0}",
+        },
+        TextKey::ExportCsvUnsupported => match lang {
+            Language::English => "This file cannot be exported as CSV",
+            Language::Turkish => "Bu dosya CSV olarak dışa aktarılamaz",
+            Language::German => "Diese Datei kann nicht als CSV exportiert werden",
         },
     }
 }
@@ -1768,9 +1816,13 @@ mod tests {
         TextKey::ExportPdf,
         TextKey::ExportDocx,
         TextKey::ExportPptx,
+        TextKey::ExportXlsx,
+        TextKey::ExportCsv,
         TextKey::CommandExportActivePdf,
         TextKey::CommandExportActiveDocx,
         TextKey::CommandExportActivePptx,
+        TextKey::CommandExportActiveXlsx,
+        TextKey::CommandExportActiveCsv,
         TextKey::ExportedTo,
         TextKey::ExportFailed,
         TextKey::ExportUnsupported,
@@ -1778,6 +1830,10 @@ mod tests {
         TextKey::ExportDocxUnsupported,
         TextKey::ExportPptxFailed,
         TextKey::ExportPptxUnsupported,
+        TextKey::ExportXlsxFailed,
+        TextKey::ExportXlsxUnsupported,
+        TextKey::ExportCsvFailed,
+        TextKey::ExportCsvUnsupported,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {
