@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+craft-docx = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
+craft-pptx = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
+encoding_rs = "0.8.44"
+gridcraft-core = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
+gridcraft-numfmt = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
+hayro = "0.10.0"
 html5ever = "0.40.1"
+lopdf = "0.48.0"
 markup5ever_rcdom = "0.40.1"
 pulldown-cmark = "0.13.6"
+quick-xml = "0.43.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

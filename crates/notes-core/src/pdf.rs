@@ -1,8 +1,10 @@
-//! PDF inspection and rasterization via the poppler command-line tools.
+//! PDF inspection and rasterization.
 //!
-//! `pdfinfo` reports the page count, and `pdftoppm` renders one page at a time
-//! to PNG. Rendered pages are cached on disk, keyed by the absolute PDF path,
-//! its modification time, the 1-based page number, and the clamped DPI.
+//! Rendering and page counting run in-process with `hayro` (pure Rust). When
+//! `hayro` cannot parse or render a document, the poppler command-line tools
+//! (`pdfinfo` and `pdftoppm`) remain available as a fallback. Rendered pages are
+//! cached on disk, keyed by the absolute PDF path, its modification time, the
+//! 1-based page number, and the clamped DPI.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -10,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::Pdf;
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 use crate::error::{CoreError, Result};
 
@@ -21,6 +28,8 @@ pub const MAX_DPI: u32 = 600;
 pub const DEFAULT_DPI: u32 = 150;
 
 const MAX_ERROR_TEXT_CHARS: usize = 300;
+/// Upper bound on the in-process raster size (RGBA pixels) for one page.
+const MAX_HAYRO_PIXELS: f64 = 64_000_000.0;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -48,9 +57,32 @@ pub fn parse_pdfinfo_pages(output: &str) -> Option<usize> {
     None
 }
 
-/// Returns the number of pages in a PDF by running `pdfinfo`.
+/// Counts PDF pages in-process with `hayro`, falling back to `pdfinfo` when
+/// the file cannot be parsed by `hayro`.
 pub fn page_count(pdf_path: &Path) -> Result<usize> {
-    page_count_with_tool(pdf_path, OsStr::new("pdfinfo"))
+    match page_count_hayro(pdf_path) {
+        Ok(count) => Ok(count),
+        Err(_) => page_count_with_tool(pdf_path, OsStr::new("pdfinfo")),
+    }
+}
+
+fn page_count_hayro(pdf_path: &Path) -> Result<usize> {
+    let bytes = fs::read(pdf_path).map_err(|err| CoreError::from_io(pdf_path, err))?;
+    let pdf = Pdf::new(bytes).map_err(|err| {
+        CoreError::Parse(format!(
+            "hayro could not parse {}: {}",
+            pdf_path.display(),
+            bounded_text(&err.to_string())
+        ))
+    })?;
+    let count = pdf.pages().len();
+    if count == 0 {
+        return Err(CoreError::Parse(format!(
+            "PDF {} has no pages",
+            pdf_path.display()
+        )));
+    }
+    Ok(count)
 }
 
 fn page_count_with_tool(pdf_path: &Path, tool: &OsStr) -> Result<usize> {
@@ -119,7 +151,8 @@ pub fn build_pdftoppm_args(
     ]
 }
 
-/// Rasterizes PDF pages with `pdftoppm` and caches the resulting PNGs.
+/// Rasterizes PDF pages in-process with `hayro`, falling back to `pdftoppm`,
+/// and caches the resulting PNGs.
 #[derive(Debug, Clone)]
 pub struct PdfRenderer {
     cache_dir: PathBuf,
@@ -160,8 +193,12 @@ impl PdfRenderer {
     /// Renders a 1-based page to a cached PNG and returns its path.
     ///
     /// The DPI is clamped to [`MIN_DPI`]..=[`MAX_DPI`]. A cached file is
-    /// returned without invoking `pdftoppm`. On success the new image is moved
-    /// into place atomically; on failure any temporary output is removed.
+    /// returned without rendering. On a cache miss the page is rendered
+    /// in-process with `hayro`; if `hayro` cannot parse or encode the document
+    /// (or the raster would be too large), `pdftoppm` is used as a fallback.
+    /// Invalid page numbers and I/O errors are returned directly. On success
+    /// the new image is moved into place atomically; on failure any temporary
+    /// output is removed.
     pub fn render_page(&self, pdf_path: &Path, page: usize, dpi: u32) -> Result<PathBuf> {
         if page == 0 {
             return Err(CoreError::InvalidPath(format!(
@@ -188,9 +225,30 @@ impl PdfRenderer {
         fs::create_dir_all(&self.cache_dir)
             .map_err(|err| CoreError::from_io(&self.cache_dir, err))?;
 
+        match render_page_hayro(&abs_pdf, page, dpi) {
+            Ok(bytes) => {
+                write_png_atomic(&self.cache_dir, &bytes, &final_path)?;
+                Ok(final_path)
+            }
+            Err(CoreError::Parse(_)) => {
+                self.render_with_pdftoppm(&abs_pdf, pdf_path, page, dpi, &final_path)?;
+                Ok(final_path)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn render_with_pdftoppm(
+        &self,
+        abs_pdf: &Path,
+        pdf_path: &Path,
+        page: usize,
+        dpi: u32,
+        final_path: &Path,
+    ) -> Result<()> {
         let prefix = unique_temp_prefix(&self.cache_dir);
         let temp_png = prefix.with_extension("png");
-        let args = build_pdftoppm_args(&abs_pdf, page, dpi, &prefix);
+        let args = build_pdftoppm_args(abs_pdf, page, dpi, &prefix);
         let output = Command::new(&self.pdftoppm_tool)
             .args(&args)
             .output()
@@ -220,22 +278,93 @@ impl PdfRenderer {
             )));
         }
 
-        if let Err(err) = fs::rename(&temp_png, &final_path) {
-            // Some platforms refuse to rename over an existing file.
-            if final_path.is_file() {
-                let _ = fs::remove_file(&final_path);
-                if let Err(retry_err) = fs::rename(&temp_png, &final_path) {
-                    let _ = fs::remove_file(&temp_png);
-                    return Err(CoreError::Io(retry_err));
-                }
-            } else {
-                let _ = fs::remove_file(&temp_png);
-                return Err(CoreError::Io(err));
-            }
-        }
-
-        Ok(final_path)
+        install_temp_file(&temp_png, final_path)
     }
+}
+
+/// Renders one 1-based page to PNG bytes in-process with `hayro`.
+fn render_page_hayro(pdf_path: &Path, page: usize, dpi: u32) -> Result<Vec<u8>> {
+    let dpi = clamp_dpi(dpi);
+    let bytes = fs::read(pdf_path).map_err(|err| CoreError::from_io(pdf_path, err))?;
+    let pdf = Pdf::new(bytes).map_err(|err| {
+        CoreError::Parse(format!(
+            "hayro could not parse {}: {}",
+            pdf_path.display(),
+            bounded_text(&err.to_string())
+        ))
+    })?;
+    let pages = pdf.pages();
+    if page == 0 || page > pages.len() {
+        return Err(CoreError::InvalidPage(page));
+    }
+    let pdf_page = &pages[page - 1];
+    let scale = dpi as f32 / 72.0;
+    let (page_width, page_height) = pdf_page.render_dimensions();
+    let width_px = f64::from(page_width) * f64::from(scale);
+    let height_px = f64::from(page_height) * f64::from(scale);
+    let max_dimension = f64::from(u16::MAX);
+    if !width_px.is_finite()
+        || !height_px.is_finite()
+        || width_px < 1.0
+        || height_px < 1.0
+        || width_px > max_dimension
+        || height_px > max_dimension
+        || width_px * height_px > MAX_HAYRO_PIXELS
+    {
+        return Err(CoreError::Parse(format!(
+            "page {page} at {dpi} DPI is too large to render in-process ({}x{} pixels)",
+            width_px.round(),
+            height_px.round()
+        )));
+    }
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let pixmap_settings = PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: WHITE,
+    };
+    let pixmap = hayro::render(
+        pdf_page,
+        &cache,
+        &interpreter_settings,
+        &render_settings,
+        &pixmap_settings,
+    );
+    pixmap.into_png().map_err(|err| {
+        CoreError::Parse(format!(
+            "hayro could not encode {} page {page} as PNG: {}",
+            pdf_path.display(),
+            bounded_text(&err.to_string())
+        ))
+    })
+}
+
+fn write_png_atomic(cache_dir: &Path, bytes: &[u8], final_path: &Path) -> Result<()> {
+    let temp_png = unique_temp_prefix(cache_dir).with_extension("png");
+    if let Err(err) = fs::write(&temp_png, bytes) {
+        let _ = fs::remove_file(&temp_png);
+        return Err(CoreError::Io(err));
+    }
+    install_temp_file(&temp_png, final_path)
+}
+
+fn install_temp_file(temp_path: &Path, final_path: &Path) -> Result<()> {
+    if let Err(err) = fs::rename(temp_path, final_path) {
+        // Some platforms refuse to rename over an existing file.
+        if final_path.is_file() {
+            let _ = fs::remove_file(final_path);
+            if let Err(retry_err) = fs::rename(temp_path, final_path) {
+                let _ = fs::remove_file(temp_path);
+                return Err(CoreError::Io(retry_err));
+            }
+        } else {
+            let _ = fs::remove_file(temp_path);
+            return Err(CoreError::Io(err));
+        }
+    }
+    Ok(())
 }
 
 fn unique_temp_prefix(cache_dir: &Path) -> PathBuf {
@@ -479,6 +608,131 @@ mod tests {
             .filter_map(|entry| entry.ok())
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    fn minimal_single_page_pdf() -> Vec<u8> {
+        let content = "0 0 1 rg 20 20 100 100 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << >> /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{}endstream",
+                content.len(),
+                content
+            ),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", index + 1, body));
+        }
+        let xref_offset = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+        pdf.push_str("0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        pdf.into_bytes()
+    }
+
+    fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.len() >= 24, "PNG should include an IHDR chunk");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        (width, height)
+    }
+
+    #[test]
+    fn hayro_renders_png_without_poppler() {
+        let temp = TempDir::new("hayro-render");
+        let pdf = temp.path.join("sample.pdf");
+        fs::write(&pdf, minimal_single_page_pdf()).expect("write sample pdf");
+        let cache = temp.path.join("cache");
+        let renderer = PdfRenderer::with_tool(&cache, "notes-missing-pdftoppm-binary");
+        let rendered = renderer.render_page(&pdf, 1, 72).expect("hayro render");
+        assert_eq!(rendered.parent(), Some(cache.as_path()));
+        let bytes = fs::read(&rendered).expect("read png");
+        assert_eq!(png_dimensions(&bytes), (200, 200));
+        let entries: Vec<_> = fs::read_dir(&cache)
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary files should remain");
+
+        let hi_dpi = renderer.render_page(&pdf, 1, 144).expect("hayro hi-dpi");
+        let hi_bytes = fs::read(&hi_dpi).expect("read hi-dpi png");
+        assert_eq!(png_dimensions(&hi_bytes), (400, 400));
+    }
+
+    #[test]
+    fn hayro_page_count_and_errors_work_without_poppler() {
+        let temp = TempDir::new("hayro-count");
+        let pdf = temp.path.join("sample.pdf");
+        fs::write(&pdf, minimal_single_page_pdf()).expect("write sample pdf");
+        assert_eq!(page_count_hayro(&pdf).expect("hayro page count"), 1);
+        assert_eq!(page_count(&pdf).expect("page count"), 1);
+
+        let garbage = temp.path.join("garbage.pdf");
+        fs::write(&garbage, b"not a pdf").expect("write garbage");
+        assert!(matches!(
+            page_count_hayro(&garbage),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            render_page_hayro(&garbage, 1, 150),
+            Err(CoreError::Parse(_))
+        ));
+        assert!(matches!(
+            render_page_hayro(&pdf, 0, 150),
+            Err(CoreError::InvalidPage(0))
+        ));
+        assert!(matches!(
+            render_page_hayro(&pdf, 2, 150),
+            Err(CoreError::InvalidPage(2))
+        ));
+        assert!(matches!(
+            render_page_hayro(&temp.path.join("missing.pdf"), 1, 150),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_pdftoppm_when_hayro_cannot_parse() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("fallback");
+        let pdf = temp.path.join("dummy.pdf");
+        fs::write(&pdf, b"%PDF-1.4\n").expect("write dummy pdf");
+        let cache = temp.path.join("cache");
+        let script = temp.path.join("fake-pdftoppm.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor last; do :; done\nprintf '\\211PNG\\r\\n\\032\\nfake' > \"$last.png\"\n",
+        )
+        .expect("write fake tool");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake tool");
+
+        let renderer = PdfRenderer::with_tool(&cache, script.as_os_str());
+        let rendered = renderer.render_page(&pdf, 1, 150).expect("fallback render");
+        assert_eq!(
+            fs::read(&rendered).expect("read fallback png"),
+            b"\x89PNG\r\n\x1a\nfake"
+        );
+        let entries: Vec<_> = fs::read_dir(&cache)
+            .expect("read cache dir")
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary files should remain");
     }
 
     #[test]

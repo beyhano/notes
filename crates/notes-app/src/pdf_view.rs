@@ -1,13 +1,17 @@
 //! PDF viewer entity: background page count/rasterization, navigation, zoom, and rendering.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, EventEmitter, IntoElement, Render, Stateful,
-    StyledImage, Window, div, img, px,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, EventEmitter,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    Point, Render, Stateful, StyledImage, Window, canvas, div, fill, img, point, px, size,
 };
-use notes_core::{CoreError, DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfRenderer, clamp_dpi, page_count};
+use notes_core::{
+    CoreError, DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfEditSession, PdfRenderer, RectKind, clamp_dpi,
+    page_count,
+};
 
 use crate::i18n::{Language, TextKey, tr, tr_args};
 use crate::theme::Theme;
@@ -16,7 +20,7 @@ pub const ZOOM_STEP: u32 = 25;
 
 /// Events emitted by the PDF viewer so the shell can surface errors and
 /// status updates outside the pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PdfViewEvent {
     /// A page rendered successfully.
     Loaded {
@@ -24,11 +28,48 @@ pub enum PdfViewEvent {
         page_count: usize,
         dpi: u32,
     },
-    /// Loading or rendering failed; contains a user-facing message.
+    /// Loading, rendering, or editing failed; contains a user-facing message.
     Error(String),
     /// The viewer was cleared or switched to a non-PDF tab.
     Cleared,
+    /// The user requested deleting a page (confirmation is handled by the shell).
+    RequestDeletePage { path: PathBuf, page: usize },
+    /// The user requested merging another PDF into this one.
+    RequestMerge { path: PathBuf },
+    /// The user placed a sticky note at normalized page coordinates.
+    RequestNote {
+        path: PathBuf,
+        page: usize,
+        x: f32,
+        y: f32,
+    },
+    /// An edit completed and was saved; contains a translated status message.
+    Edited(String),
 }
+
+/// Active annotation tool for the displayed PDF page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfTool {
+    Select,
+    Box,
+    Highlight,
+    Ink,
+    Note,
+}
+
+#[derive(Clone, Debug)]
+struct DrawingState {
+    start: (f32, f32),
+    current: (f32, f32),
+    points: Vec<(f32, f32)>,
+}
+
+const BOX_COLOR: (f32, f32, f32) = (0.9, 0.1, 0.1);
+const HIGHLIGHT_COLOR: (f32, f32, f32) = (1.0, 0.9, 0.0);
+const INK_COLOR: (f32, f32, f32) = (0.1, 0.2, 0.9);
+const NOTE_COLOR: (f32, f32, f32) = (1.0, 0.75, 0.0);
+const INK_WIDTH: f32 = 2.0;
+const MIN_DRAW_NORM: f32 = 0.004;
 
 /// Clamps a 1-based page number into `1..=page_count`. With no pages loaded,
 /// returns 1.
@@ -99,6 +140,30 @@ pub fn format_pdf_error(language: Language, error: &CoreError) -> String {
     PdfFailure::from_core(error).format(language)
 }
 
+fn format_pdf_edit_error(language: Language, error: &CoreError) -> String {
+    match error {
+        CoreError::PdfToolMissing(tool) if tool == "pdfunite" => {
+            tr_args(language, TextKey::PdfMergeToolMissing, &[tool])
+        }
+        CoreError::PdfToolMissing(tool) => tr_args(language, TextKey::PdfPreviewRequires, &[tool]),
+        _ => tr_args(language, TextKey::PdfEditFailed, &[&error.to_string()]),
+    }
+}
+
+fn normalized_pointer(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<(f32, f32)> {
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let x = (position.x - bounds.left()).as_f32() / width;
+    let y = (position.y - bounds.top()).as_f32() / height;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
 impl EventEmitter<PdfViewEvent> for PdfView {}
 
 pub struct PdfView {
@@ -112,6 +177,8 @@ pub struct PdfView {
     failure: Option<PdfFailure>,
     theme: Theme,
     language: Language,
+    tool: PdfTool,
+    drawing: Option<DrawingState>,
     generation: u64,
     renderer: PdfRenderer,
 }
@@ -129,6 +196,8 @@ impl PdfView {
             failure: None,
             theme,
             language,
+            tool: PdfTool::Select,
+            drawing: None,
             generation: 0,
             renderer: PdfRenderer::with_default_cache(),
         }
@@ -157,6 +226,8 @@ impl PdfView {
         self.rendered_path = None;
         self.loading = false;
         self.failure = None;
+        self.tool = PdfTool::Select;
+        self.drawing = None;
         cx.emit(PdfViewEvent::Cleared);
         cx.notify();
     }
@@ -181,6 +252,8 @@ impl PdfView {
         self.rendered_path = None;
         self.loading = true;
         self.failure = None;
+        self.tool = PdfTool::Select;
+        self.drawing = None;
         cx.emit(PdfViewEvent::Cleared);
 
         let abs_path = workspace_root.join(&pdf_path);
@@ -257,6 +330,7 @@ impl PdfView {
         let target = clamp_page(page, self.page_count);
         if target != self.page || self.failure.is_some() {
             self.page = target;
+            self.drawing = None;
             self.render_current(cx);
         }
     }
@@ -265,6 +339,7 @@ impl PdfView {
         if self.page_count == 0 {
             return;
         }
+        self.drawing = None;
         let next = zoom_in_dpi(self.dpi);
         if next != self.dpi {
             self.dpi = next;
@@ -278,6 +353,7 @@ impl PdfView {
         if self.page_count == 0 {
             return;
         }
+        self.drawing = None;
         let next = zoom_out_dpi(self.dpi);
         if next != self.dpi {
             self.dpi = next;
@@ -288,6 +364,7 @@ impl PdfView {
     }
 
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.drawing = None;
         if self.dpi != DEFAULT_DPI {
             self.dpi = DEFAULT_DPI;
             if self.page_count > 0 {
@@ -298,6 +375,377 @@ impl PdfView {
         } else {
             cx.notify();
         }
+    }
+
+    fn cancel_drawing_internal(&mut self) {
+        self.drawing = None;
+    }
+
+    /// Cancels any in-progress drawing and returns to the Select tool.
+    pub fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
+        let changed = self.drawing.take().is_some() || self.tool != PdfTool::Select;
+        self.tool = PdfTool::Select;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn select_tool(&mut self, tool: PdfTool, cx: &mut Context<Self>) {
+        self.tool = tool;
+        self.drawing = None;
+        cx.notify();
+    }
+
+    fn run_edit<F>(&mut self, edit_page: usize, cx: &mut Context<Self>, edit: F) -> bool
+    where
+        F: FnOnce(
+            &mut PdfEditSession,
+            usize,
+        ) -> notes_core::Result<(usize, Option<usize>, TextKey)>,
+    {
+        let Some(pdf_path) = self.active_path.clone() else {
+            return false;
+        };
+        let absolute = self.workspace_root.join(&pdf_path);
+        let result = (|| -> notes_core::Result<(usize, Option<usize>, TextKey)> {
+            let mut session = PdfEditSession::open(&absolute)?;
+            let outcome = edit(&mut session, edit_page)?;
+            session.save()?;
+            Ok(outcome)
+        })();
+        match result {
+            Ok((new_page_count, new_page, status_key)) => {
+                self.page_count = new_page_count.max(1);
+                self.page = new_page.unwrap_or(self.page).clamp(1, self.page_count);
+                self.cancel_drawing_internal();
+                self.failure = None;
+                self.render_current(cx);
+                cx.emit(PdfViewEvent::Edited(
+                    tr(self.language, status_key).to_string(),
+                ));
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                cx.emit(PdfViewEvent::Error(format_pdf_edit_error(
+                    self.language,
+                    &error,
+                )));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn rotate_left(&mut self, cx: &mut Context<Self>) {
+        let page = self.page;
+        self.run_edit(page, cx, |session, page| {
+            session.rotate_page(page, -90)?;
+            Ok((session.page_count(), Some(page), TextKey::PdfStatusRotated))
+        });
+    }
+
+    fn rotate_right(&mut self, cx: &mut Context<Self>) {
+        let page = self.page;
+        self.run_edit(page, cx, |session, page| {
+            session.rotate_page(page, 90)?;
+            Ok((session.page_count(), Some(page), TextKey::PdfStatusRotated))
+        });
+    }
+
+    fn move_page_up(&mut self, cx: &mut Context<Self>) {
+        if self.page <= 1 {
+            return;
+        }
+        let page = self.page;
+        self.run_edit(page, cx, |session, page| {
+            session.move_page(page, page - 1)?;
+            Ok((
+                session.page_count(),
+                Some(page - 1),
+                TextKey::PdfStatusMoved,
+            ))
+        });
+    }
+
+    fn move_page_down(&mut self, cx: &mut Context<Self>) {
+        if self.page >= self.page_count {
+            return;
+        }
+        let page = self.page;
+        self.run_edit(page, cx, |session, page| {
+            session.move_page(page, page + 1)?;
+            Ok((
+                session.page_count(),
+                Some(page + 1),
+                TextKey::PdfStatusMoved,
+            ))
+        });
+    }
+
+    fn insert_blank_page(&mut self, cx: &mut Context<Self>) {
+        let page = self.page;
+        self.run_edit(page, cx, |session, page| {
+            session.insert_blank_page(page)?;
+            Ok((
+                session.page_count(),
+                Some(page + 1),
+                TextKey::PdfStatusInserted,
+            ))
+        });
+    }
+
+    pub fn delete_page_at(&mut self, path: &Path, page: usize, cx: &mut Context<Self>) -> bool {
+        if self.active_path.as_deref() != Some(path) {
+            return false;
+        }
+        self.run_edit(page, cx, |session, page| {
+            session.delete_page(page)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusDeleted))
+        })
+    }
+
+    pub fn merge_pdf(&mut self, other: &Path, cx: &mut Context<Self>) -> bool {
+        let page = self.page;
+        self.run_edit(page, cx, |session, _page| {
+            session.merge_pdf(other)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusMerged))
+        })
+    }
+
+    fn add_rect_current(
+        &mut self,
+        kind: RectKind,
+        rect: (f32, f32, f32, f32),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let page = self.page;
+        let color = match kind {
+            RectKind::Box => BOX_COLOR,
+            RectKind::Highlight => HIGHLIGHT_COLOR,
+        };
+        self.run_edit(page, cx, move |session, page| {
+            session.add_rect(page, rect, kind, color)?;
+            Ok((
+                session.page_count(),
+                None,
+                TextKey::PdfStatusAnnotationAdded,
+            ))
+        })
+    }
+
+    fn add_ink_current(&mut self, points: &[(f32, f32)], cx: &mut Context<Self>) -> bool {
+        let page = self.page;
+        let strokes = vec![points.to_vec()];
+        self.run_edit(page, cx, move |session, page| {
+            session.add_ink(page, &strokes, INK_COLOR, INK_WIDTH)?;
+            Ok((
+                session.page_count(),
+                None,
+                TextKey::PdfStatusAnnotationAdded,
+            ))
+        })
+    }
+
+    pub fn add_note_at(
+        &mut self,
+        path: &Path,
+        page: usize,
+        x: f32,
+        y: f32,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_path.as_deref() != Some(path) {
+            return false;
+        }
+        let text = text.to_string();
+        self.run_edit(page, cx, move |session, page| {
+            session.add_note(page, (x, y), &text, NOTE_COLOR)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusNoteAdded))
+        })
+    }
+
+    fn on_page_mouse_down(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((u, v)) = normalized_pointer(bounds, position) else {
+            return;
+        };
+        match self.tool {
+            PdfTool::Select => {}
+            PdfTool::Note => {
+                let Some(path) = self.active_path.clone() else {
+                    return;
+                };
+                self.tool = PdfTool::Select;
+                self.drawing = None;
+                cx.emit(PdfViewEvent::RequestNote {
+                    path,
+                    page: self.page,
+                    x: u,
+                    y: v,
+                });
+                cx.notify();
+            }
+            PdfTool::Box | PdfTool::Highlight | PdfTool::Ink => {
+                let points = if self.tool == PdfTool::Ink {
+                    vec![(u, v)]
+                } else {
+                    Vec::new()
+                };
+                self.drawing = Some(DrawingState {
+                    start: (u, v),
+                    current: (u, v),
+                    points,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_page_mouse_move(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+        dragging: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drawing.is_none() {
+            return;
+        }
+        if !dragging {
+            self.drawing = None;
+            cx.notify();
+            return;
+        }
+        let Some((u, v)) = normalized_pointer(bounds, position) else {
+            return;
+        };
+        let Some(drawing) = self.drawing.as_mut() else {
+            return;
+        };
+        drawing.current = (u, v);
+        if self.tool == PdfTool::Ink {
+            let should_push = drawing.points.last().is_none_or(|(last_u, last_v)| {
+                let dx = u - *last_u;
+                let dy = v - *last_v;
+                dx * dx + dy * dy > 0.000004
+            });
+            if should_push {
+                drawing.points.push((u, v));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_page_mouse_up(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let tool = self.tool;
+        let Some(mut drawing) = self.drawing.take() else {
+            return;
+        };
+        if let Some((u, v)) = normalized_pointer(bounds, position) {
+            drawing.current = (u, v);
+            if tool == PdfTool::Ink {
+                let should_push = drawing.points.last().is_none_or(|(last_u, last_v)| {
+                    let dx = u - *last_u;
+                    let dy = v - *last_v;
+                    dx * dx + dy * dy > 0.000004
+                });
+                if should_push {
+                    drawing.points.push((u, v));
+                }
+            }
+        }
+        self.tool = PdfTool::Select;
+        match tool {
+            PdfTool::Box | PdfTool::Highlight => {
+                let x0 = drawing.start.0.min(drawing.current.0);
+                let y0 = drawing.start.1.min(drawing.current.1);
+                let x1 = drawing.start.0.max(drawing.current.0);
+                let y1 = drawing.start.1.max(drawing.current.1);
+                if x1 - x0 >= MIN_DRAW_NORM && y1 - y0 >= MIN_DRAW_NORM {
+                    let kind = if tool == PdfTool::Box {
+                        RectKind::Box
+                    } else {
+                        RectKind::Highlight
+                    };
+                    self.add_rect_current(kind, (x0, y0, x1, y1), cx);
+                }
+            }
+            PdfTool::Ink if drawing.points.len() >= 2 => {
+                self.add_ink_current(&drawing.points, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn on_rotate_left_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.rotate_left(cx);
+    }
+
+    fn on_rotate_right_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.rotate_right(cx);
+    }
+
+    fn on_move_up_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_page_up(cx);
+    }
+
+    fn on_move_down_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_page_down(cx);
+    }
+
+    fn on_insert_blank_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.insert_blank_page(cx);
+    }
+
+    fn on_delete_page_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        cx.emit(PdfViewEvent::RequestDeletePage {
+            path,
+            page: self.page,
+        });
+        cx.notify();
+    }
+
+    fn on_merge_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        cx.emit(PdfViewEvent::RequestMerge { path });
+        cx.notify();
+    }
+
+    fn on_tool_select_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Select, cx);
+    }
+
+    fn on_tool_box_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Box, cx);
+    }
+
+    fn on_tool_highlight_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Highlight, cx);
+    }
+
+    fn on_tool_ink_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Ink, cx);
+    }
+
+    fn on_tool_note_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Note, cx);
     }
 
     /// Short page/zoom summary for the status bar while a PDF is active.
@@ -396,12 +844,17 @@ impl PdfView {
         self.reset_zoom(cx);
     }
 
-    fn render_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+    fn render_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let has_pdf = self.active_path.is_some() && self.page_count > 0;
         let can_prev = has_pdf && self.page > 1;
         let can_next = has_pdf && self.page < self.page_count;
         let can_zoom_out = has_pdf && self.dpi > MIN_DPI;
         let can_zoom_in = has_pdf && self.dpi < MAX_DPI;
+        let can_edit = has_pdf && !self.loading;
+        let can_move_up = can_edit && self.page > 1;
+        let can_move_down = can_edit && self.page < self.page_count;
+        let can_delete = can_edit && self.page_count > 1;
+        let can_draw = has_pdf && self.rendered_path.is_some();
         let page_label = if self.page_count == 0 {
             tr(self.language, TextKey::PdfPageEmpty).to_string()
         } else {
@@ -409,8 +862,16 @@ impl PdfView {
             let count = self.page_count.to_string();
             tr_args(self.language, TextKey::PdfPageLabel, &[&page, &count])
         };
+        let separator = || {
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .bg(theme.border)
+                .flex_shrink_0()
+        };
 
         div()
+            .id("pdf-toolbar")
             .w_full()
             .flex()
             .flex_row()
@@ -422,6 +883,7 @@ impl PdfView {
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
+            .overflow_x_scroll()
             .child(pdf_button(
                 "pdf-prev",
                 tr(self.language, TextKey::PdfPrev).to_string(),
@@ -437,7 +899,7 @@ impl PdfView {
                 cx.listener(Self::on_next_click),
             ))
             .child(div().px_1().text_color(theme.text).child(page_label))
-            .child(div().flex_1())
+            .child(separator())
             .child(pdf_button(
                 "pdf-zoom-out",
                 "-".to_string(),
@@ -459,6 +921,116 @@ impl PdfView {
                 theme,
                 cx.listener(Self::on_zoom_in_click),
             ))
+            .child(separator())
+            .child(pdf_edit_button(
+                "pdf-rotate-left",
+                tr(self.language, TextKey::PdfRotateLeft).to_string(),
+                can_edit,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_rotate_left_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-rotate-right",
+                tr(self.language, TextKey::PdfRotateRight).to_string(),
+                can_edit,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_rotate_right_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-move-up",
+                tr(self.language, TextKey::PdfMoveUp).to_string(),
+                can_move_up,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_move_up_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-move-down",
+                tr(self.language, TextKey::PdfMoveDown).to_string(),
+                can_move_down,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_move_down_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-insert-blank",
+                tr(self.language, TextKey::PdfInsertBlank).to_string(),
+                can_edit,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_insert_blank_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-delete-page",
+                tr(self.language, TextKey::PdfDeletePage).to_string(),
+                can_delete,
+                false,
+                true,
+                theme,
+                cx.listener(Self::on_delete_page_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-merge",
+                tr(self.language, TextKey::PdfMerge).to_string(),
+                can_edit,
+                false,
+                false,
+                theme,
+                cx.listener(Self::on_merge_click),
+            ))
+            .child(separator())
+            .child(pdf_edit_button(
+                "pdf-tool-select",
+                tr(self.language, TextKey::PdfToolSelect).to_string(),
+                has_pdf,
+                self.tool == PdfTool::Select,
+                false,
+                theme,
+                cx.listener(Self::on_tool_select_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-tool-box",
+                tr(self.language, TextKey::PdfToolBox).to_string(),
+                can_draw,
+                self.tool == PdfTool::Box,
+                false,
+                theme,
+                cx.listener(Self::on_tool_box_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-tool-highlight",
+                tr(self.language, TextKey::PdfToolHighlight).to_string(),
+                can_draw,
+                self.tool == PdfTool::Highlight,
+                false,
+                theme,
+                cx.listener(Self::on_tool_highlight_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-tool-ink",
+                tr(self.language, TextKey::PdfToolInk).to_string(),
+                can_draw,
+                self.tool == PdfTool::Ink,
+                false,
+                theme,
+                cx.listener(Self::on_tool_ink_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-tool-note",
+                tr(self.language, TextKey::PdfToolNote).to_string(),
+                can_draw,
+                self.tool == PdfTool::Note,
+                false,
+                theme,
+                cx.listener(Self::on_tool_note_click),
+            ))
     }
 }
 
@@ -471,6 +1043,7 @@ fn pdf_button(
 ) -> Stateful<Div> {
     let button = div()
         .id(id)
+        .flex_shrink_0()
         .px_2()
         .py_1()
         .rounded_sm()
@@ -494,10 +1067,53 @@ fn pdf_button(
     })
 }
 
+fn pdf_edit_button(
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    active: bool,
+    danger: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let background = if active {
+        theme.selection
+    } else if enabled {
+        theme.hover_bg
+    } else {
+        theme.sidebar_bg
+    };
+    let text_color = if !enabled {
+        theme.muted_text
+    } else if danger {
+        theme.danger
+    } else {
+        theme.text
+    };
+    let hover_bg = theme.selection;
+    let button = div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(background)
+        .text_color(text_color)
+        .child(label);
+    button.when(enabled, move |element| {
+        element
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .on_click(on_click)
+    })
+}
+
 impl Render for PdfView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let language = self.language;
+        let entity = cx.entity();
         let toolbar = self.render_toolbar(theme, cx);
         let is_message = self.failure.is_some() || self.loading || self.rendered_path.is_none();
 
@@ -541,17 +1157,106 @@ impl Render for PdfView {
                 .into_any_element()
         } else if let Some(path) = &self.rendered_path {
             let path = path.clone();
-            img(path)
-                .max_w_full()
-                .rounded_sm()
-                .with_fallback(move || {
-                    div()
-                        .p_4()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(tr(language, TextKey::PdfCouldNotDisplayRendered))
-                        .into_any_element()
+            let entity_for_canvas = entity.clone();
+            let image = img(path).max_w_full().rounded_sm().with_fallback(move || {
+                div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(tr(language, TextKey::PdfCouldNotDisplayRendered))
+                    .into_any_element()
+            });
+            let overlay = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let (drawing, tool) = {
+                        let view = entity_for_canvas.read(cx);
+                        (view.drawing.clone(), view.tool)
+                    };
+                    if let Some(drawing) = drawing {
+                        let width = bounds.size.width.as_f32();
+                        let height = bounds.size.height.as_f32();
+                        if width > 0.0 && height > 0.0 {
+                            match tool {
+                                PdfTool::Box | PdfTool::Highlight => {
+                                    let x0 = drawing.start.0.min(drawing.current.0);
+                                    let y0 = drawing.start.1.min(drawing.current.1);
+                                    let x1 = drawing.start.0.max(drawing.current.0);
+                                    let y1 = drawing.start.1.max(drawing.current.1);
+                                    let rect_bounds = Bounds::new(
+                                        point(
+                                            px(bounds.left().as_f32() + x0 * width),
+                                            px(bounds.top().as_f32() + y0 * height),
+                                        ),
+                                        size(px((x1 - x0) * width), px((y1 - y0) * height)),
+                                    );
+                                    window
+                                        .paint_quad(fill(rect_bounds, theme.accent.opacity(0.25)));
+                                }
+                                PdfTool::Ink if drawing.points.len() >= 2 => {
+                                    let mut builder = PathBuilder::stroke(px(2.0));
+                                    for (index, (u, v)) in drawing.points.iter().enumerate() {
+                                        let target = point(
+                                            px(bounds.left().as_f32() + u * width),
+                                            px(bounds.top().as_f32() + v * height),
+                                        );
+                                        if index == 0 {
+                                            builder.move_to(target);
+                                        } else {
+                                            builder.line_to(target);
+                                        }
+                                    }
+                                    if let Ok(path) = builder.build() {
+                                        window.paint_path(path, theme.accent);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let entity_down = entity_for_canvas.clone();
+                    window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture
+                            || ev.button != MouseButton::Left
+                            || !bounds.contains(&ev.position)
+                        {
+                            return;
+                        }
+                        entity_down.update(cx, |this, cx| {
+                            this.on_page_mouse_down(bounds, ev.position, cx);
+                        });
+                    });
+                    let entity_move = entity_for_canvas.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        entity_move.update(cx, |this, cx| {
+                            this.on_page_mouse_move(bounds, ev.position, ev.dragging(), cx);
+                        });
+                    });
+                    let entity_up = entity_for_canvas.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        entity_up.update(cx, |this, cx| {
+                            this.on_page_mouse_up(bounds, ev.position, cx);
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full();
+            div()
+                .relative()
+                .when(self.tool != PdfTool::Select, |element| {
+                    element.cursor(CursorStyle::Crosshair)
                 })
+                .child(image)
+                .child(overlay)
                 .into_any_element()
         } else {
             div()
@@ -643,6 +1348,35 @@ mod tests {
         assert_eq!(dpi_label(Language::English, DEFAULT_DPI), "150 DPI");
         assert_eq!(dpi_label(Language::English, 1), format!("{MIN_DPI} DPI"));
         assert_eq!(dpi_label(Language::English, 9999), format!("{MAX_DPI} DPI"));
+    }
+
+    #[test]
+    fn pointer_normalization_clamps_to_displayed_bounds() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(200.0)));
+        assert_eq!(
+            normalized_pointer(bounds, point(px(60.0), px(120.0))),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            normalized_pointer(bounds, point(px(-50.0), px(500.0))),
+            Some((0.0, 1.0))
+        );
+        let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0)));
+        assert_eq!(normalized_pointer(empty, point(px(0.0), px(0.0))), None);
+    }
+
+    #[test]
+    fn edit_error_formats_merge_tool_hint() {
+        let missing = format_pdf_edit_error(
+            Language::English,
+            &CoreError::PdfToolMissing("pdfunite".to_string()),
+        );
+        assert!(missing.contains("pdfunite"));
+        assert!(missing.contains("poppler-utils"));
+        let other =
+            format_pdf_edit_error(Language::Turkish, &CoreError::Parse("bad edit".to_string()));
+        assert!(other.contains("PDF düzenlenemedi"));
+        assert!(other.contains("bad edit"));
     }
 
     #[test]

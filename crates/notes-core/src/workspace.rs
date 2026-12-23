@@ -13,6 +13,9 @@ pub const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Absolute upper bound for text files opened read-only via `read_large`.
 pub const READ_HARD_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum size of a binary document read via `read_bytes`.
+pub const MAX_BINARY_FILE_BYTES: usize = 50 * 1024 * 1024;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A directory entry returned by `list_dir`.
@@ -38,6 +41,8 @@ pub trait WorkspaceBackend {
     fn read(&self, path: &Path) -> Result<String>;
     /// Reads a text file up to `READ_HARD_LIMIT_BYTES` for read-only viewing.
     fn read_large(&self, path: &Path) -> Result<String>;
+    /// Reads raw bytes for binary document formats (Office, etc.).
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>>;
     fn write(&self, path: &Path, content: &str) -> Result<()>;
     fn create_file(&self, path: &Path) -> Result<()>;
     fn create_dir(&self, path: &Path) -> Result<()>;
@@ -114,6 +119,26 @@ pub fn read_text_with_limit(path: &Path, limit: usize) -> Result<String> {
     read_text_at(path, path, limit)
 }
 
+fn read_bytes_at(target: &Path, label: &Path, limit: usize) -> Result<Vec<u8>> {
+    let metadata = fs::metadata(target).map_err(|err| CoreError::from_io(target, err))?;
+    if metadata.is_dir() {
+        return Err(CoreError::InvalidPath(label.display().to_string()));
+    }
+    if metadata.len() > limit as u64 {
+        return Err(CoreError::TooLarge(label.display().to_string()));
+    }
+    let bytes = fs::read(target).map_err(|err| CoreError::from_io(target, err))?;
+    if bytes.len() > limit {
+        return Err(CoreError::TooLarge(label.display().to_string()));
+    }
+    Ok(bytes)
+}
+
+/// Reads raw bytes from a filesystem path with an explicit size limit.
+pub fn read_bytes_with_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_bytes_at(path, path, limit)
+}
+
 const SNIFF_BYTES: usize = 8 * 1024;
 
 const BINARY_EXTENSIONS: &[&str] = &[
@@ -121,16 +146,18 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "bz2", "xz", "tar", "zst", "tgz", "tbz2", "txz", "cbz", "cbr", "png", "jpg", "jpeg", "gif",
     "webp", "bmp", "ico", "psd", "mp3", "mp4", "mkv", "mov", "avi", "wav", "flac", "ogg", "opus",
     "aac", "wma", "mid", "midi", "webm", "flv", "wmv", "mpg", "mpeg", "3gp", "sqlite", "db", "ttf",
-    "otf", "ttc", "woff", "woff2", "eot", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
-    "iso", "dmg", "msi", "apk", "deb", "rpm", "doc", "xls", "ppt", "bat", "cmd", "com", "scr",
+    "otf", "ttc", "woff", "woff2", "eot", "odt", "ods", "odp", "epub", "iso", "dmg", "msi", "apk",
+    "deb", "rpm", "doc", "xls", "ppt", "bat", "cmd", "com", "scr",
 ];
 
 /// Returns whether a workspace file should be shown in the file tree/palette.
 ///
-/// Directories are handled by callers. PDFs are supported explicitly despite
-/// being binary; known binary/archive/executable extensions are rejected
-/// outright, and remaining files are accepted only when their initial bytes
-/// look like UTF-8 text without NUL bytes.
+/// Directories are handled by callers. PDFs and Office documents are supported
+/// explicitly despite being binary, and CSV is allowed explicitly so legacy
+/// encodings such as Windows-1254 remain visible; known
+/// binary/archive/executable extensions are rejected outright, and remaining
+/// files are accepted only when their initial bytes look like UTF-8 text
+/// without NUL bytes.
 pub fn is_readable_file(path: &Path) -> bool {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -144,7 +171,7 @@ pub fn is_readable_file(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase());
     if let Some(ext) = extension.as_deref() {
-        if ext == "pdf" {
+        if matches!(ext, "pdf" | "docx" | "xlsx" | "pptx" | "csv") {
             return true;
         }
         if BINARY_EXTENSIONS.contains(&ext) {
@@ -185,6 +212,12 @@ impl LocalFsBackend {
         let relative = normalize_non_empty(path)?;
         let target = self.root.join(&relative);
         read_text_at(&target, &relative, limit)
+    }
+
+    fn read_bytes_with_limit(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
+        let relative = normalize_non_empty(path)?;
+        let target = self.root.join(&relative);
+        read_bytes_at(&target, &relative, limit)
     }
 
     fn resolve_non_empty(&self, path: &Path) -> Result<PathBuf> {
@@ -433,6 +466,10 @@ impl WorkspaceBackend for LocalFsBackend {
         self.read_with_limit(path, READ_HARD_LIMIT_BYTES)
     }
 
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        self.read_bytes_with_limit(path, MAX_BINARY_FILE_BYTES)
+    }
+
     fn write(&self, path: &Path, content: &str) -> Result<()> {
         let resolved = self.resolve_non_empty(path)?;
         self.write_atomic(&resolved, content)
@@ -564,6 +601,13 @@ impl Workspace {
     pub fn read_large(&self, path: &Path) -> Result<String> {
         let relative = normalize_non_empty(path)?;
         self.backend.read_large(&relative)
+    }
+
+    /// Reads raw bytes for binary document formats up to
+    /// `MAX_BINARY_FILE_BYTES`.
+    pub fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        let relative = normalize_non_empty(path)?;
+        self.backend.read_bytes(&relative)
     }
 
     pub fn write(&self, path: &Path, content: &str) -> Result<()> {

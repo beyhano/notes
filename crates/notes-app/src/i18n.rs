@@ -201,6 +201,10 @@ pub enum TextKey {
     FileKindHtml,
     FileKindPdf,
     FileKindPlain,
+    FileKindDocx,
+    FileKindXlsx,
+    FileKindPptx,
+    FileKindCsv,
     PreviewError,
     NothingToPreview,
     PreviewPlaceholder,
@@ -224,6 +228,35 @@ pub enum TextKey {
     PlaceholderEditorUnavailable,
     PlaceholderHtmlUnavailable,
     PlaceholderPdfUnavailable,
+    PlaceholderOfficeUnavailable,
+    PdfRotateLeft,
+    PdfRotateRight,
+    PdfMoveUp,
+    PdfMoveDown,
+    PdfInsertBlank,
+    PdfDeletePage,
+    PdfMerge,
+    PdfToolSelect,
+    PdfToolBox,
+    PdfToolHighlight,
+    PdfToolInk,
+    PdfToolNote,
+    PdfStatusRotated,
+    PdfStatusMoved,
+    PdfStatusInserted,
+    PdfStatusDeleted,
+    PdfStatusMerged,
+    PdfStatusAnnotationAdded,
+    PdfStatusNoteAdded,
+    PdfEditFailed,
+    PdfMergeToolMissing,
+    PdfDeleteConfirmTitle,
+    PdfDeleteConfirmMsg,
+    PdfNoteTitle,
+    PdfNotePrompt,
+    AddButton,
+    PdfMergePickerFailed,
+    PdfMergePickerClosed,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1029,6 +1062,26 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Düz metin",
             Language::German => "Nur Text",
         },
+        TextKey::FileKindDocx => match lang {
+            Language::English => "Word Document",
+            Language::Turkish => "Word Belgesi",
+            Language::German => "Word-Dokument",
+        },
+        TextKey::FileKindXlsx => match lang {
+            Language::English => "Excel Spreadsheet",
+            Language::Turkish => "Excel Tablosu",
+            Language::German => "Excel-Tabelle",
+        },
+        TextKey::FileKindPptx => match lang {
+            Language::English => "PowerPoint Presentation",
+            Language::Turkish => "PowerPoint Sunumu",
+            Language::German => "PowerPoint-Präsentation",
+        },
+        TextKey::FileKindCsv => match lang {
+            Language::English => "CSV Spreadsheet",
+            Language::Turkish => "CSV Tablosu",
+            Language::German => "CSV-Tabelle",
+        },
         TextKey::PreviewError => match lang {
             Language::English => "Preview error: {0}",
             Language::Turkish => "Önizleme hatası: {0}",
@@ -1143,6 +1196,157 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "PDF preview unavailable.",
             Language::Turkish => "PDF önizlemesi kullanılamıyor.",
             Language::German => "PDF-Vorschau nicht verfügbar.",
+        },
+        TextKey::PlaceholderOfficeUnavailable => match lang {
+            Language::English => "Document preview unavailable.",
+            Language::Turkish => "Belge önizlemesi kullanılamıyor.",
+            Language::German => "Dokumentvorschau nicht verfügbar.",
+        },
+        TextKey::PdfRotateLeft => match lang {
+            Language::English => "Rotate Left",
+            Language::Turkish => "Sola Döndür",
+            Language::German => "Nach links drehen",
+        },
+        TextKey::PdfRotateRight => match lang {
+            Language::English => "Rotate Right",
+            Language::Turkish => "Sağa Döndür",
+            Language::German => "Nach rechts drehen",
+        },
+        TextKey::PdfMoveUp => match lang {
+            Language::English => "Move Page Up",
+            Language::Turkish => "Sayfayı Yukarı Taşı",
+            Language::German => "Seite nach oben",
+        },
+        TextKey::PdfMoveDown => match lang {
+            Language::English => "Move Page Down",
+            Language::Turkish => "Sayfayı Aşağı Taşı",
+            Language::German => "Seite nach unten",
+        },
+        TextKey::PdfInsertBlank => match lang {
+            Language::English => "Insert Blank Page",
+            Language::Turkish => "Boş Sayfa Ekle",
+            Language::German => "Leere Seite einfügen",
+        },
+        TextKey::PdfDeletePage => match lang {
+            Language::English => "Delete Page",
+            Language::Turkish => "Sayfayı Sil",
+            Language::German => "Seite löschen",
+        },
+        TextKey::PdfMerge => match lang {
+            Language::English => "Merge PDF…",
+            Language::Turkish => "PDF Birleştir…",
+            Language::German => "PDF zusammenführen…",
+        },
+        TextKey::PdfToolSelect => match lang {
+            Language::English => "Select",
+            Language::Turkish => "Seç",
+            Language::German => "Auswählen",
+        },
+        TextKey::PdfToolBox => match lang {
+            Language::English => "Box",
+            Language::Turkish => "Kutu",
+            Language::German => "Rechteck",
+        },
+        TextKey::PdfToolHighlight => match lang {
+            Language::English => "Highlight",
+            Language::Turkish => "Vurgula",
+            Language::German => "Hervorheben",
+        },
+        TextKey::PdfToolInk => match lang {
+            Language::English => "Ink",
+            Language::Turkish => "Mürekkep",
+            Language::German => "Freihand",
+        },
+        TextKey::PdfToolNote => match lang {
+            Language::English => "Note",
+            Language::Turkish => "Not",
+            Language::German => "Notiz",
+        },
+        TextKey::PdfStatusRotated => match lang {
+            Language::English => "Page rotated",
+            Language::Turkish => "Sayfa döndürüldü",
+            Language::German => "Seite gedreht",
+        },
+        TextKey::PdfStatusMoved => match lang {
+            Language::English => "Page moved",
+            Language::Turkish => "Sayfa taşındı",
+            Language::German => "Seite verschoben",
+        },
+        TextKey::PdfStatusInserted => match lang {
+            Language::English => "Blank page inserted",
+            Language::Turkish => "Boş sayfa eklendi",
+            Language::German => "Leere Seite eingefügt",
+        },
+        TextKey::PdfStatusDeleted => match lang {
+            Language::English => "Page deleted",
+            Language::Turkish => "Sayfa silindi",
+            Language::German => "Seite gelöscht",
+        },
+        TextKey::PdfStatusMerged => match lang {
+            Language::English => "PDF merged",
+            Language::Turkish => "PDF birleştirildi",
+            Language::German => "PDF zusammengeführt",
+        },
+        TextKey::PdfStatusAnnotationAdded => match lang {
+            Language::English => "Annotation added",
+            Language::Turkish => "Açıklama eklendi",
+            Language::German => "Anmerkung hinzugefügt",
+        },
+        TextKey::PdfStatusNoteAdded => match lang {
+            Language::English => "Note added",
+            Language::Turkish => "Not eklendi",
+            Language::German => "Notiz hinzugefügt",
+        },
+        TextKey::PdfEditFailed => match lang {
+            Language::English => "PDF edit failed: {0}",
+            Language::Turkish => "PDF düzenlenemedi: {0}",
+            Language::German => "PDF-Bearbeitung fehlgeschlagen: {0}",
+        },
+        TextKey::PdfMergeToolMissing => match lang {
+            Language::English => {
+                "PDF merge requires {0} (poppler-utils). Install it to merge PDFs."
+            }
+            Language::Turkish => {
+                "PDF birleştirme {0} (poppler-utils) gerektirir. PDF'leri birleştirmek için yükleyin."
+            }
+            Language::German => {
+                "Zum Zusammenführen von PDFs wird {0} (poppler-utils) benötigt. Installieren Sie es."
+            }
+        },
+        TextKey::PdfDeleteConfirmTitle => match lang {
+            Language::English => "Delete Page",
+            Language::Turkish => "Sayfayı Sil",
+            Language::German => "Seite löschen",
+        },
+        TextKey::PdfDeleteConfirmMsg => match lang {
+            Language::English => "Delete page {0}? This cannot be undone.",
+            Language::Turkish => "Sayfa {0} silinsin mi? Bu işlem geri alınamaz.",
+            Language::German => "Seite {0} löschen? Dies kann nicht rückgängig gemacht werden.",
+        },
+        TextKey::PdfNoteTitle => match lang {
+            Language::English => "Add Note",
+            Language::Turkish => "Not Ekle",
+            Language::German => "Notiz hinzufügen",
+        },
+        TextKey::PdfNotePrompt => match lang {
+            Language::English => "Enter a note for page {0}:",
+            Language::Turkish => "Sayfa {0} için bir not girin:",
+            Language::German => "Notiz für Seite {0} eingeben:",
+        },
+        TextKey::AddButton => match lang {
+            Language::English => "Add",
+            Language::Turkish => "Ekle",
+            Language::German => "Hinzufügen",
+        },
+        TextKey::PdfMergePickerFailed => match lang {
+            Language::English => "Could not open file picker: {0}",
+            Language::Turkish => "Dosya seçici açılamadı: {0}",
+            Language::German => "Dateiauswahl konnte nicht geöffnet werden: {0}",
+        },
+        TextKey::PdfMergePickerClosed => match lang {
+            Language::English => "File picker closed unexpectedly",
+            Language::Turkish => "Dosya seçici beklenmedik şekilde kapandı",
+            Language::German => "Dateiauswahl wurde unerwartet geschlossen",
         },
     }
 }
@@ -1341,6 +1545,10 @@ mod tests {
         TextKey::FileKindHtml,
         TextKey::FileKindPdf,
         TextKey::FileKindPlain,
+        TextKey::FileKindDocx,
+        TextKey::FileKindXlsx,
+        TextKey::FileKindPptx,
+        TextKey::FileKindCsv,
         TextKey::PreviewError,
         TextKey::NothingToPreview,
         TextKey::PreviewPlaceholder,
@@ -1364,6 +1572,35 @@ mod tests {
         TextKey::PlaceholderEditorUnavailable,
         TextKey::PlaceholderHtmlUnavailable,
         TextKey::PlaceholderPdfUnavailable,
+        TextKey::PlaceholderOfficeUnavailable,
+        TextKey::PdfRotateLeft,
+        TextKey::PdfRotateRight,
+        TextKey::PdfMoveUp,
+        TextKey::PdfMoveDown,
+        TextKey::PdfInsertBlank,
+        TextKey::PdfDeletePage,
+        TextKey::PdfMerge,
+        TextKey::PdfToolSelect,
+        TextKey::PdfToolBox,
+        TextKey::PdfToolHighlight,
+        TextKey::PdfToolInk,
+        TextKey::PdfToolNote,
+        TextKey::PdfStatusRotated,
+        TextKey::PdfStatusMoved,
+        TextKey::PdfStatusInserted,
+        TextKey::PdfStatusDeleted,
+        TextKey::PdfStatusMerged,
+        TextKey::PdfStatusAnnotationAdded,
+        TextKey::PdfStatusNoteAdded,
+        TextKey::PdfEditFailed,
+        TextKey::PdfMergeToolMissing,
+        TextKey::PdfDeleteConfirmTitle,
+        TextKey::PdfDeleteConfirmMsg,
+        TextKey::PdfNoteTitle,
+        TextKey::PdfNotePrompt,
+        TextKey::AddButton,
+        TextKey::PdfMergePickerFailed,
+        TextKey::PdfMergePickerClosed,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {

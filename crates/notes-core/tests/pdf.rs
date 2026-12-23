@@ -1,10 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use notes_core::{PdfRenderer, page_count};
+use notes_core::{CoreError, PdfRenderer, page_count};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -29,10 +28,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn tool_available(name: &str) -> bool {
-    Command::new(name).arg("-v").output().is_ok()
 }
 
 /// Builds a minimal, valid single-page PDF with computed xref offsets.
@@ -78,11 +73,16 @@ fn write_sample_pdf(dir: &Path) -> PathBuf {
     path
 }
 
+fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() >= 24, "PNG should include an IHDR chunk");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width, height)
+}
+
 #[test]
 fn page_count_reads_single_page_pdf() {
-    if !tool_available("pdfinfo") {
-        return;
-    }
     let temp = TempDir::new("page-count");
     let pdf = write_sample_pdf(&temp.path);
     assert_eq!(page_count(&pdf).expect("page count"), 1);
@@ -90,9 +90,6 @@ fn page_count_reads_single_page_pdf() {
 
 #[test]
 fn render_page_creates_png_and_reuses_cache() {
-    if !tool_available("pdftoppm") {
-        return;
-    }
     let temp = TempDir::new("render");
     let pdf = write_sample_pdf(&temp.path);
     let cache = temp.path.join("cache");
@@ -104,6 +101,11 @@ fn render_page_creates_png_and_reuses_cache() {
     let bytes = fs::read(&first).expect("read rendered PNG");
     assert!(bytes.len() > 8, "rendered PNG should be non-empty");
     assert_eq!(&bytes[..4], b"\x89PNG", "rendered file should be a PNG");
+    assert_eq!(
+        png_dimensions(&bytes),
+        (277, 277),
+        "200pt page at 100 DPI should render at 277x277 pixels"
+    );
 
     let first_mtime = fs::metadata(&first)
         .expect("metadata")
@@ -130,4 +132,24 @@ fn render_page_creates_png_and_reuses_cache() {
         .filter_map(|entry| entry.ok())
         .collect();
     assert_eq!(entries.len(), 1, "no temporary files should remain");
+}
+
+#[test]
+fn render_page_rejects_garbage_and_invalid_pages() {
+    let temp = TempDir::new("invalid");
+    let pdf = write_sample_pdf(&temp.path);
+    let renderer = PdfRenderer::new(temp.path.join("cache"));
+
+    let err = renderer.render_page(&pdf, 0, 100).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidPath(_)));
+    let err = renderer.render_page(&pdf, 2, 100).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidPage(2)));
+
+    let garbage = temp.path.join("garbage.pdf");
+    fs::write(&garbage, b"this is not a PDF file").expect("write garbage");
+    let err = renderer.render_page(&garbage, 1, 100).unwrap_err();
+    assert!(
+        matches!(err, CoreError::Parse(_) | CoreError::PdfToolMissing(_)),
+        "unexpected error: {err}"
+    );
 }

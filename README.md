@@ -13,7 +13,10 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 - Multiline text editor with cursor/selection movement, clipboard support, undo/redo, and basic Markdown syntax highlighting.
 - Live Markdown preview split view with debounced parsing and local image support.
 - Static HTML structural preview (scripts and external resources are not loaded or executed).
-- PDF viewing through Poppler (`pdfinfo`/`pdftoppm`) with page navigation, zoom presets, and a rendered-page cache.
+- PDF viewing with in-process rendering via `hayro` (pure Rust), page navigation, zoom presets, and a rendered-page cache. Poppler (`pdfinfo`/`pdftoppm`) remains only as a fallback when `hayro` cannot parse or render a document.
+- In-app PDF editing: rotate, move, insert blank pages, delete pages (with confirmation), merge another PDF via `pdfunite`, and add visual annotations (box, highlight, freehand ink, sticky notes). Edits save immediately with atomic writes; sticky notes use UTF-16BE strings for Unicode text including Turkish.
+- Native read-only Office document previews for `.docx`, `.xlsx`, and `.pptx` (no LibreOffice or external tools required). DOCX files are read with `craft-docx` (WordCraft's OOXML reader) and converted to the shared preview renderer (headings resolved from styles/outline levels, paragraphs with bold/italic/strikethrough runs and hyperlinks, bullet/numbered lists, tables), with the original hand-written DOCX parser kept as a fallback; XLSX sheet tables with shared strings, numbers, booleans, and formulas, plus number/date formatting via `gridcraft-numfmt` (dates, percentages, currency/accounting, and custom format codes from `styles.xml`, with General fallback); PPTX slides are read with `craft-pptx` (title placeholders or first text body as level-2 headings, remaining text bodies as paragraphs with bold/italic/strikethrough runs and links, tables as tables) with the original hand-written PPTX parser kept as a fallback.
+- Read-only CSV spreadsheet preview: first row as headers with grid rows, automatic comma/semicolon/tab delimiter detection, RFC 4180 quoting (including embedded delimiters, quotes, and newlines), UTF-8 BOM stripping, Windows-1254 fallback for Turkish Excel exports, and caps of 2000 rows and 100 columns.
 - Workspace search with line results, debounce, background execution, and stale-result cancellation.
 - Command palette with file matching, navigation commands, and keyboard support.
 - Light and dark themes, persisted preferences, and distraction-free status bar feedback.
@@ -25,7 +28,7 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 
 - Rust toolchain with Cargo (project uses the Rust 2024 edition; a recent stable toolchain is recommended).
 - Linux desktop build dependencies required by GPUI (the `gpui_platform` dependency enables Wayland and X11).
-- `poppler-utils` for PDF viewing (`pdfinfo` and `pdftoppm` must be available on `PATH`).
+- `poppler-utils` is optional for normal PDF viewing and page counting (rendered in-process via `hayro`); it provides the fallback `pdfinfo`/`pdftoppm` path and is required for merging PDFs (`pdfunite` must be available on `PATH`).
 
 ## Build and Run
 
@@ -94,7 +97,10 @@ cargo build -p notes
 - The MVP is fully local: no sync, accounts, authentication, or network calls.
 - Local images only; remote `http(s)` images are displayed as alt text and URL rather than fetched.
 - HTML preview is a safe static rendering; scripts and external styles/resources are not executed or loaded.
-- PDF rendering requires Poppler; missing `pdfinfo`/`pdftoppm` shows an explanatory error and install hint.
+- PDF rendering uses `hayro` in-process; if `hayro` cannot handle a PDF it falls back to Poppler (`pdfinfo`/`pdftoppm`), which must be installed on `PATH` for that fallback. Merging PDFs always requires `pdfunite` from Poppler.
 - Files larger than 2 MB open read-only, with a hard limit of 16 MB; larger or binary files show an error.
 - No file watching; refresh operations are manual through workspace interactions.
 - No WYSIWYG Markdown editing; the editor remains plain text with line-based highlighting.
+- PDF editing changes pages/annotations only; existing PDF text is not edited, and annotation tools use fixed default colors. Merge requires `pdfunite` from Poppler.
+- Office previews are structural and read-only: images, charts, themes, and exact layout/formatting fidelity are not rendered. DOCX headers/footers, notes, comments, and drawings are ignored (tracked deletions are skipped; links are shown as links), and large documents are capped at 10,000 output units (blocks/list items/table rows) and 2,000 rows per table. PPTX shapes/images/charts/diagrams, speaker notes, animations, transitions, and empty placeholders are ignored; slide text uses each shape's own text (placeholder text inheritance is not resolved), and large presentations are capped at 500 slides, 10,000 output units, and 2,000 rows × 100 columns per table. XLSX number/date formatting uses `gridcraft-numfmt` with en-US display conventions (region-specific separators, month names, and system dates are not applied); sheet previews are capped at 500 rows and 50 columns per sheet; PPTX tables are flattened into slide paragraphs.
+- CSV previews are read-only and not editable in the app (use a plain text editor or an external spreadsheet tool to edit); previews are capped at 2000 rows and 100 columns, and non-UTF-8 files are decoded as Windows-1254.

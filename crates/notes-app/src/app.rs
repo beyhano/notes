@@ -14,7 +14,10 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Rgba, SharedString,
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
-use notes_core::{CoreError, Document, SearchHit, Workspace, parse_html, parse_markdown};
+use notes_core::{
+    CoreError, Document, SearchHit, Workspace, parse_csv, parse_docx, parse_html, parse_markdown,
+    parse_pptx, parse_xlsx,
+};
 
 use crate::config::{
     Config, DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, clamp_preview_ratio,
@@ -117,13 +120,35 @@ fn apply_preview_drag(start_ratio: f32, delta_x: f32, available_width: f32) -> f
 
 #[derive(Clone, Debug)]
 enum Modal {
-    NewFile { dir: PathBuf },
-    NewFolder { dir: PathBuf },
-    Rename { path: PathBuf },
-    DeleteConfirm { paths: Vec<PathBuf> },
-    UnsavedCloseTab { path: PathBuf },
-    UnsavedBulkClose { paths: Vec<PathBuf> },
+    NewFile {
+        dir: PathBuf,
+    },
+    NewFolder {
+        dir: PathBuf,
+    },
+    Rename {
+        path: PathBuf,
+    },
+    DeleteConfirm {
+        paths: Vec<PathBuf>,
+    },
+    UnsavedCloseTab {
+        path: PathBuf,
+    },
+    UnsavedBulkClose {
+        paths: Vec<PathBuf>,
+    },
     UnsavedQuit,
+    DeletePdfPage {
+        path: PathBuf,
+        page: usize,
+    },
+    PdfNote {
+        path: PathBuf,
+        page: usize,
+        x: f32,
+        y: f32,
+    },
 }
 
 pub struct AppShell {
@@ -210,7 +235,7 @@ impl AppShell {
         let pdf_subscription = cx.subscribe_in(
             &pdf_view,
             window,
-            |this, _pdf_view, event: &PdfViewEvent, _window, cx| match event {
+            |this, _pdf_view, event: &PdfViewEvent, window, cx| match event {
                 PdfViewEvent::Error(message) => {
                     this.pdf_error = Some(message.clone());
                     this.last_error = Some(message.clone());
@@ -222,6 +247,44 @@ impl AppShell {
                     {
                         this.last_error = None;
                     }
+                    cx.notify();
+                }
+                PdfViewEvent::RequestDeletePage { path, page } => {
+                    if this.modal.is_none() && this.palette_input.is_none() {
+                        this.open_confirm_modal(
+                            Modal::DeletePdfPage {
+                                path: path.clone(),
+                                page: *page,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                PdfViewEvent::RequestMerge { path } => {
+                    if this.modal.is_none() && this.palette_input.is_none() {
+                        this.open_pdf_merge_dialog(path.clone(), window, cx);
+                    }
+                }
+                PdfViewEvent::RequestNote { path, page, x, y } => {
+                    if this.modal.is_none() && this.palette_input.is_none() {
+                        this.open_text_modal(
+                            Modal::PdfNote {
+                                path: path.clone(),
+                                page: *page,
+                                x: *x,
+                                y: *y,
+                            },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                PdfViewEvent::Edited(message) => {
+                    this.pdf_error = None;
+                    this.last_error = None;
+                    this.status_message = Some(message.clone());
                     cx.notify();
                 }
             },
@@ -745,6 +808,10 @@ impl AppShell {
                 self.clear_pdf_view(cx);
                 self.load_html_preview(tab.path.clone(), cx);
             }
+            FileKind::Docx | FileKind::Xlsx | FileKind::Pptx | FileKind::Csv => {
+                self.clear_pdf_view(cx);
+                self.load_office_preview(tab.path.clone(), tab.kind, cx);
+            }
             FileKind::Pdf => {
                 self.reset_preview(cx);
                 self.pdf_view.update(cx, |pdf_view, cx| {
@@ -781,6 +848,62 @@ impl AppShell {
                                 &[&path_text, &error_text],
                             )
                         }),
+                        Err(err) => Err(open_error_message(self.language, &path, &err)),
+                    },
+                    None => Err(tr(self.language, TextKey::NoFolderIsOpen).to_string()),
+                };
+                self.html_cache.insert(path.clone(), result.clone());
+                result
+            }
+        };
+        self.preview_path = Some(path.clone());
+        match result {
+            Ok(document) => {
+                self.preview.update(cx, |preview, cx| {
+                    preview.set_document(document, path, root, cx);
+                });
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                self.preview.update(cx, |preview, cx| {
+                    preview.set_error(message, path, root, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_office_preview(&mut self, path: PathBuf, kind: FileKind, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root() else {
+            self.reset_preview(cx);
+            return;
+        };
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let cached = self.html_cache.get(&path).cloned();
+        let result = match cached {
+            Some(result) => result,
+            None => {
+                let result = match self.workspace.as_ref() {
+                    Some(workspace) => match workspace.read_bytes(&path) {
+                        Ok(bytes) => {
+                            let parsed = match kind {
+                                FileKind::Docx => parse_docx(&bytes),
+                                FileKind::Xlsx => parse_xlsx(&bytes),
+                                FileKind::Pptx => parse_pptx(&bytes),
+                                FileKind::Csv => parse_csv(&bytes),
+                                _ => return,
+                            };
+                            parsed.map_err(|err| {
+                                let path_text = path.display().to_string();
+                                let error_text = err.to_string();
+                                tr_args(
+                                    self.language,
+                                    TextKey::CouldNotParseFile,
+                                    &[&path_text, &error_text],
+                                )
+                            })
+                        }
                         Err(err) => Err(open_error_message(self.language, &path, &err)),
                     },
                     None => Err(tr(self.language, TextKey::NoFolderIsOpen).to_string()),
@@ -1803,10 +1926,14 @@ impl AppShell {
             Modal::NewFile { dir } => self.create_new_file(dir, name, window, cx),
             Modal::NewFolder { dir } => self.create_new_folder(dir, name, window, cx),
             Modal::Rename { path } => self.rename_path(path, name, window, cx),
+            Modal::PdfNote { path, page, x, y } => {
+                self.add_pdf_note(path, page, (x, y), name, window, cx)
+            }
             Modal::DeleteConfirm { .. }
             | Modal::UnsavedCloseTab { .. }
             | Modal::UnsavedBulkClose { .. }
-            | Modal::UnsavedQuit => {}
+            | Modal::UnsavedQuit
+            | Modal::DeletePdfPage { .. } => {}
         }
     }
 
@@ -1977,6 +2104,105 @@ impl AppShell {
             self.last_error = Some(errors.join("; "));
         }
         cx.notify();
+    }
+
+    fn open_pdf_merge_dialog(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(paths)) => paths.and_then(|paths| paths.into_iter().next()),
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::PdfMergePickerFailed,
+                            &[&err.to_string()],
+                        ));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                Err(_) => {
+                    this.update(cx, |this, cx| {
+                        this.last_error =
+                            Some(tr(this.language, TextKey::PdfMergePickerClosed).to_string());
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                if let Some(other) = selected
+                    && this.active_path().as_deref() == Some(path.as_path())
+                {
+                    this.pdf_view.update(cx, |view, cx| {
+                        view.merge_pdf(&other, cx);
+                    });
+                }
+                this.restore_focus(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_pdf_note(
+        &mut self,
+        path: PathBuf,
+        page: usize,
+        position: (f32, f32),
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edited = self.pdf_view.update(cx, |view, cx| {
+            view.add_note_at(&path, page, position.0, position.1, &text, cx)
+        });
+        if edited {
+            self.modal = None;
+            self.prompt_input = None;
+            self.last_error = None;
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm_delete_pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::DeletePdfPage { path, page }) = self.modal.clone() else {
+            return;
+        };
+        let deleted = self
+            .pdf_view
+            .update(cx, |view, cx| view.delete_page_at(&path, page, cx));
+        if deleted {
+            self.modal = None;
+            self.prompt_input = None;
+            self.last_error = None;
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_modal_delete_pdf_page(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_delete_pdf_page(window, cx);
     }
 
     fn rename_open_paths(&mut self, old_path: &Path, new_path: &Path) {
@@ -2419,7 +2645,12 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_context_menu(window, cx);
+        if self.context_menu.is_some() {
+            self.dismiss_context_menu(window, cx);
+        } else if self.modal.is_none() && self.palette_input.is_none() {
+            self.pdf_view
+                .update(cx, |view, cx| view.cancel_interaction(cx));
+        }
     }
 
     fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -3134,6 +3365,14 @@ impl AppShell {
                 tr(language, TextKey::UnsavedChangesTitle).to_string(),
                 tr(language, TextKey::UnsavedQuitMsg).to_string(),
             ),
+            Modal::DeletePdfPage { page, .. } => (
+                tr(language, TextKey::PdfDeleteConfirmTitle).to_string(),
+                tr_args(language, TextKey::PdfDeleteConfirmMsg, &[&page.to_string()]),
+            ),
+            Modal::PdfNote { page, .. } => (
+                tr(language, TextKey::PdfNoteTitle).to_string(),
+                tr_args(language, TextKey::PdfNotePrompt, &[&page.to_string()]),
+            ),
         };
 
         let mut card = div()
@@ -3172,7 +3411,10 @@ impl AppShell {
         let secondary_text = theme.text;
 
         let buttons = match modal {
-            Modal::NewFile { .. } | Modal::NewFolder { .. } | Modal::Rename { .. } => div()
+            Modal::NewFile { .. }
+            | Modal::NewFolder { .. }
+            | Modal::Rename { .. }
+            | Modal::PdfNote { .. } => div()
                 .flex()
                 .flex_row()
                 .justify_end()
@@ -3189,6 +3431,8 @@ impl AppShell {
                     "modal-confirm",
                     if matches!(modal, Modal::Rename { .. }) {
                         tr(language, TextKey::Rename)
+                    } else if matches!(modal, Modal::PdfNote { .. }) {
+                        tr(language, TextKey::AddButton)
                     } else {
                         tr(language, TextKey::Create)
                     },
@@ -3217,6 +3461,27 @@ impl AppShell {
                     theme.danger.opacity(0.85),
                     theme.accent_text,
                     cx.listener(Self::on_modal_delete),
+                )),
+            Modal::DeletePdfPage { .. } => div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(dialog_button(
+                    "modal-cancel",
+                    tr(language, TextKey::Cancel),
+                    secondary_bg,
+                    secondary_hover,
+                    secondary_text,
+                    cx.listener(Self::on_modal_cancel),
+                ))
+                .child(dialog_button(
+                    "modal-delete-pdf-page",
+                    tr(language, TextKey::Delete),
+                    theme.danger,
+                    theme.danger.opacity(0.85),
+                    theme.accent_text,
+                    cx.listener(Self::on_modal_delete_pdf_page),
                 )),
             Modal::UnsavedCloseTab { .. } => div()
                 .flex()
@@ -3448,6 +3713,9 @@ fn placeholder_note(kind: FileKind, language: Language) -> &'static str {
         FileKind::Markdown | FileKind::Plain => tr(language, TextKey::PlaceholderEditorUnavailable),
         FileKind::Html => tr(language, TextKey::PlaceholderHtmlUnavailable),
         FileKind::Pdf => tr(language, TextKey::PlaceholderPdfUnavailable),
+        FileKind::Docx | FileKind::Xlsx | FileKind::Pptx | FileKind::Csv => {
+            tr(language, TextKey::PlaceholderOfficeUnavailable)
+        }
     }
 }
 
@@ -3728,7 +3996,14 @@ impl Render for AppShell {
                             .w_full()
                             .child(self.pdf_view.clone()),
                     )
-                } else if tab.kind == FileKind::Html {
+                } else if matches!(
+                    tab.kind,
+                    FileKind::Html
+                        | FileKind::Docx
+                        | FileKind::Xlsx
+                        | FileKind::Pptx
+                        | FileKind::Csv
+                ) {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()

@@ -1,0 +1,490 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lopdf::{Dictionary, Document as LopdfDocument, Object, Stream, dictionary};
+use notes_core::{CoreError, PdfEditSession, RectKind};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("notes-pdf-edit-{name}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct PageSpec {
+    marker: String,
+    width: f32,
+    height: f32,
+    rotate: Option<i32>,
+}
+
+fn page(marker: &str, width: f32, height: f32) -> PageSpec {
+    PageSpec {
+        marker: marker.to_string(),
+        width,
+        height,
+        rotate: None,
+    }
+}
+
+fn rotated_page(marker: &str, width: f32, height: f32, rotate: i32) -> PageSpec {
+    PageSpec {
+        marker: marker.to_string(),
+        width,
+        height,
+        rotate: Some(rotate),
+    }
+}
+
+fn build_pdf(path: &Path, pages: &[PageSpec], inherit_media_box: bool) {
+    let mut doc = LopdfDocument::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let mut page_ids = Vec::new();
+    for spec in pages {
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            format!("BT /F1 12 Tf 10 10 Td ({}) Tj ET", spec.marker).into_bytes(),
+        ));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Resources", Object::Reference(resources_id));
+        page.set("Contents", Object::Reference(content));
+        if !inherit_media_box {
+            page.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(f64::from(spec.width)),
+                    Object::Real(f64::from(spec.height)),
+                ]),
+            );
+        }
+        if let Some(rotate) = spec.rotate {
+            page.set("Rotate", Object::Integer(i64::from(rotate)));
+        }
+        let page_id = doc.add_object(Object::Dictionary(page));
+        page_ids.push(page_id);
+    }
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_dict.set(
+        "Kids",
+        Object::Array(page_ids.iter().map(|id| Object::Reference(*id)).collect()),
+    );
+    pages_dict.set("Count", Object::Integer(page_ids.len() as i64));
+    if inherit_media_box {
+        pages_dict.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(300.0),
+                Object::Real(500.0),
+            ]),
+        );
+    }
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let catalog = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog);
+    doc.save(path).unwrap();
+}
+
+fn page_content(doc: &LopdfDocument, page: u32) -> String {
+    let page_id = *doc.get_pages().get(&page).unwrap();
+    String::from_utf8_lossy(&doc.get_page_content(page_id)).into_owned()
+}
+
+fn annotations(doc: &LopdfDocument, page: u32) -> Vec<&Dictionary> {
+    let page_id = *doc.get_pages().get(&page).unwrap();
+    doc.get_page_annotations(page_id).unwrap()
+}
+
+fn subtype(dictionary: &Dictionary) -> String {
+    String::from_utf8_lossy(dictionary.get(b"Subtype").unwrap().as_name().unwrap()).into_owned()
+}
+
+fn rect_values(dictionary: &Dictionary) -> Vec<f32> {
+    dictionary
+        .get(b"Rect")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_float_f64().unwrap() as f32)
+        .collect()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        assert!(
+            (a - b).abs() < 0.01,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn delete_page_updates_count_and_refuses_last_page() {
+    let dir = TempDir::new("delete");
+    let path = dir.file("doc.pdf");
+    build_pdf(
+        &path,
+        &[page("P1", 200.0, 400.0), page("P2", 300.0, 500.0)],
+        false,
+    );
+    let mut session = PdfEditSession::open(&path).unwrap();
+    assert_eq!(session.page_count(), 2);
+    session.delete_page(1).unwrap();
+    assert_eq!(session.page_count(), 1);
+    assert!(matches!(session.delete_page(1), Err(CoreError::Parse(_))));
+    assert!(matches!(
+        session.delete_page(0),
+        Err(CoreError::InvalidPage(0))
+    ));
+    assert!(matches!(
+        session.delete_page(2),
+        Err(CoreError::InvalidPage(2))
+    ));
+    session.save().unwrap();
+
+    let reloaded = LopdfDocument::load(&path).unwrap();
+    assert_eq!(reloaded.get_pages().len(), 1);
+    assert!(page_content(&reloaded, 1).contains("P2"));
+}
+
+#[test]
+fn rotate_page_accumulates_and_normalizes() {
+    let dir = TempDir::new("rotate");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[rotated_page("P1", 200.0, 400.0, 270)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session.rotate_page(1, 90).unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let page_id = *doc.get_pages().get(&1).unwrap();
+    let rotate = doc
+        .get_dictionary(page_id)
+        .unwrap()
+        .get(b"Rotate")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert_eq!(rotate, 0);
+
+    session.rotate_page(1, -90).unwrap();
+    session.rotate_page(1, -90).unwrap();
+    session.save().unwrap();
+    let doc = LopdfDocument::load(&path).unwrap();
+    let page_id = *doc.get_pages().get(&1).unwrap();
+    assert_eq!(
+        doc.get_dictionary(page_id)
+            .unwrap()
+            .get(b"Rotate")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        180
+    );
+}
+
+#[test]
+fn move_page_reorders_pages() {
+    let dir = TempDir::new("move");
+    let path = dir.file("doc.pdf");
+    build_pdf(
+        &path,
+        &[
+            page("P1", 200.0, 400.0),
+            page("P2", 300.0, 500.0),
+            page("P3", 400.0, 600.0),
+        ],
+        false,
+    );
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session.move_page(1, 3).unwrap();
+    assert_eq!(session.page_size(1).unwrap(), (300.0, 500.0));
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    assert_eq!(doc.get_pages().len(), 3);
+    assert!(page_content(&doc, 1).contains("P2"));
+    assert!(page_content(&doc, 2).contains("P3"));
+    assert!(page_content(&doc, 3).contains("P1"));
+}
+
+#[test]
+fn insert_blank_page_materializes_inherited_media_box() {
+    let dir = TempDir::new("insert");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 0.0, 0.0), page("P2", 0.0, 0.0)], true);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    assert_eq!(session.page_size(1).unwrap(), (300.0, 500.0));
+    session.insert_blank_page(1).unwrap();
+    assert_eq!(session.page_count(), 3);
+    assert_eq!(session.page_size(2).unwrap(), (300.0, 500.0));
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    assert_eq!(doc.get_pages().len(), 3);
+    assert!(page_content(&doc, 1).contains("P1"));
+    assert!(page_content(&doc, 2).trim().is_empty());
+    assert!(page_content(&doc, 3).contains("P2"));
+    let page2 = *doc.get_pages().get(&2).unwrap();
+    let media_box = doc
+        .get_dictionary(page2)
+        .unwrap()
+        .get(b"MediaBox")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let values: Vec<f32> = media_box
+        .iter()
+        .map(|value| value.as_float_f64().unwrap() as f32)
+        .collect();
+    assert_close(&values, &[0.0, 0.0, 300.0, 500.0]);
+}
+
+#[test]
+fn annotations_use_rotation_mapping_and_utf16_text() {
+    let dir = TempDir::new("annotations");
+    let path = dir.file("doc.pdf");
+    build_pdf(
+        &path,
+        &[
+            rotated_page("P1", 200.0, 400.0, 90),
+            page("P2", 200.0, 400.0),
+        ],
+        false,
+    );
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_rect(1, (0.1, 0.2, 0.4, 0.5), RectKind::Box, (1.0, 0.0, 0.0))
+        .unwrap();
+    session
+        .add_rect(
+            2,
+            (0.1, 0.2, 0.5, 0.4),
+            RectKind::Highlight,
+            (1.0, 1.0, 0.0),
+        )
+        .unwrap();
+    session
+        .add_ink(2, &[vec![(0.1, 0.2), (0.5, 0.6)]], (0.0, 0.0, 1.0), 2.0)
+        .unwrap();
+    let note_text = "Türkçe not 📝";
+    session
+        .add_note(2, (0.5, 0.5), note_text, (1.0, 0.8, 0.0))
+        .unwrap();
+    assert!(matches!(
+        session.add_ink(2, &[], (0.0, 0.0, 0.0), 1.0),
+        Err(CoreError::Parse(_))
+    ));
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let page1 = annotations(&doc, 1);
+    assert_eq!(page1.len(), 1);
+    assert_eq!(subtype(page1[0]), "Square");
+    assert_close(&rect_values(page1[0]), &[40.0, 40.0, 100.0, 160.0]);
+    assert_eq!(
+        page1[0].get(b"Border").unwrap().as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(page1[0].get(b"F").unwrap().as_i64().unwrap(), 4);
+
+    let page2 = annotations(&doc, 2);
+    assert_eq!(page2.len(), 3);
+    let highlight = page2
+        .iter()
+        .find(|annot| subtype(annot) == "Highlight")
+        .unwrap();
+    assert_close(&rect_values(highlight), &[20.0, 240.0, 100.0, 320.0]);
+    let quad: Vec<f32> = highlight
+        .get(b"QuadPoints")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_float_f64().unwrap() as f32)
+        .collect();
+    assert_close(
+        &quad,
+        &[20.0, 320.0, 100.0, 320.0, 20.0, 240.0, 100.0, 240.0],
+    );
+
+    let ink = page2.iter().find(|annot| subtype(annot) == "Ink").unwrap();
+    assert_close(&rect_values(ink), &[18.0, 158.0, 102.0, 322.0]);
+    let ink_list = ink.get(b"InkList").unwrap().as_array().unwrap();
+    let first_stroke: Vec<f32> = ink_list[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_float_f64().unwrap() as f32)
+        .collect();
+    assert_close(&first_stroke, &[20.0, 320.0, 100.0, 160.0]);
+    assert_eq!(
+        ink.get(b"BS")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"W")
+            .unwrap()
+            .as_float_f64()
+            .unwrap(),
+        2.0
+    );
+
+    let note = page2.iter().find(|annot| subtype(annot) == "Text").unwrap();
+    assert_close(&rect_values(note), &[88.0, 188.0, 112.0, 212.0]);
+    let decoded = lopdf::decode_text_string(note.get(b"Contents").unwrap()).unwrap();
+    assert_eq!(decoded, note_text);
+    let raw = note.get(b"Contents").unwrap().as_str().unwrap();
+    assert_eq!(&raw[..2], &[0xFE, 0xFF]);
+    assert_eq!(
+        String::from_utf8_lossy(note.get(b"Name").unwrap().as_name().unwrap()),
+        "Comment"
+    );
+}
+
+#[test]
+fn annotations_append_to_existing_indirect_annots_array() {
+    let dir = TempDir::new("existing-annots");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 200.0, 400.0)], false);
+    {
+        let mut doc = LopdfDocument::load(&path).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let existing = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Contents" => Object::string_literal("existing"),
+        });
+        let array_id = doc.add_object(Object::Array(vec![Object::Reference(existing)]));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", Object::Reference(array_id));
+        doc.save(&path).unwrap();
+    }
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_rect(1, (0.1, 0.1, 0.2, 0.2), RectKind::Box, (1.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    assert_eq!(annotations(&doc, 1).len(), 2);
+}
+
+#[test]
+fn save_is_atomic_and_leaves_no_temp_files() {
+    let dir = TempDir::new("atomic");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 200.0, 400.0)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_rect(1, (0.1, 0.1, 0.3, 0.3), RectKind::Box, (0.0, 1.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let entries: Vec<String> = fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["doc.pdf".to_string()]);
+    assert!(LopdfDocument::load(&path).is_ok());
+
+    let dir2 = TempDir::new("save-failure");
+    let path2 = dir2.file("doc.pdf");
+    build_pdf(&path2, &[page("P1", 200.0, 400.0)], false);
+    let mut session2 = PdfEditSession::open(&path2).unwrap();
+    fs::remove_dir_all(&dir2.path).unwrap();
+    assert!(session2.save().is_err());
+}
+
+#[test]
+fn open_rejects_missing_and_garbage_files() {
+    let dir = TempDir::new("invalid");
+    assert!(matches!(
+        PdfEditSession::open(&dir.file("missing.pdf")),
+        Err(CoreError::NotFound(_)) | Err(CoreError::Io(_)) | Err(CoreError::Parse(_))
+    ));
+    let garbage = dir.file("garbage.pdf");
+    fs::write(&garbage, b"this is not a PDF").unwrap();
+    assert!(matches!(
+        PdfEditSession::open(&garbage),
+        Err(CoreError::Parse(_)) | Err(CoreError::Io(_))
+    ));
+}
+
+#[test]
+fn merge_pdf_concatenates_pages_or_reports_missing_tool() {
+    let dir = TempDir::new("merge");
+    let first = dir.file("first.pdf");
+    let second = dir.file("second.pdf");
+    build_pdf(
+        &first,
+        &[page("A1", 200.0, 400.0), page("A2", 200.0, 400.0)],
+        false,
+    );
+    build_pdf(
+        &second,
+        &[page("B1", 300.0, 500.0), page("B2", 300.0, 500.0)],
+        false,
+    );
+    let mut session = PdfEditSession::open(&first).unwrap();
+    match session.merge_pdf(&second) {
+        Ok(()) => {
+            assert_eq!(session.page_count(), 4);
+            let doc = LopdfDocument::load(&first).unwrap();
+            assert_eq!(doc.get_pages().len(), 4);
+            assert!(page_content(&doc, 1).contains("A1"));
+            assert!(page_content(&doc, 2).contains("A2"));
+            assert!(page_content(&doc, 3).contains("B1"));
+            assert!(page_content(&doc, 4).contains("B2"));
+        }
+        Err(CoreError::PdfToolMissing(tool)) => {
+            assert_eq!(tool, "pdfunite");
+        }
+        Err(error) => panic!("unexpected merge error: {error}"),
+    }
+    assert!(matches!(
+        session.merge_pdf(&dir.file("missing.pdf")),
+        Err(CoreError::NotFound(_))
+    ));
+}

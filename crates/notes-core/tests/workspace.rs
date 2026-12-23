@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use notes_core::{CoreError, MAX_TEXT_FILE_BYTES, Workspace, read_text_with_limit};
+use notes_core::{
+    CoreError, MAX_TEXT_FILE_BYTES, Workspace, read_bytes_with_limit, read_text_with_limit,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -365,6 +367,10 @@ fn list_dir_and_list_files_only_include_readable_files() {
         .write(Path::new("sub/child.md"), "child")
         .unwrap();
     fs::write(ws.root.join("doc.pdf"), b"%PDF-1.4\n\0binary").unwrap();
+    fs::write(ws.root.join("word.docx"), b"PK\x03\x04\0docx").unwrap();
+    fs::write(ws.root.join("sheet.xlsx"), b"PK\x03\x04\0xlsx").unwrap();
+    fs::write(ws.root.join("slides.pptx"), b"PK\x03\x04\0pptx").unwrap();
+    fs::write(ws.root.join("data.csv"), [0xF0, b';', 0xFE, b'\n']).unwrap();
     fs::write(ws.root.join("archive.zip"), b"PK\x03\x04\0binary").unwrap();
     fs::write(ws.root.join("prog.exe"), b"MZ\0binary").unwrap();
     fs::write(
@@ -383,7 +389,18 @@ fn list_dir_and_list_files_only_include_readable_files() {
 
     let entries = ws.workspace.list_dir(Path::new("")).unwrap();
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    for expected in ["sub", "note.md", "page.html", "doc.pdf", "README", "empty"] {
+    for expected in [
+        "sub",
+        "note.md",
+        "page.html",
+        "doc.pdf",
+        "word.docx",
+        "sheet.xlsx",
+        "slides.pptx",
+        "data.csv",
+        "README",
+        "empty",
+    ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
     }
     for hidden in [
@@ -403,11 +420,15 @@ fn list_dir_and_list_files_only_include_readable_files() {
         files,
         vec![
             PathBuf::from("README"),
+            PathBuf::from("data.csv"),
             PathBuf::from("doc.pdf"),
             PathBuf::from("empty"),
             PathBuf::from("note.md"),
             PathBuf::from("page.html"),
+            PathBuf::from("sheet.xlsx"),
+            PathBuf::from("slides.pptx"),
             PathBuf::from("sub").join("child.md"),
+            PathBuf::from("word.docx"),
         ]
     );
 }
@@ -489,5 +510,36 @@ fn duplicate_rejects_missing_root_and_outside_paths() {
     assert!(matches!(
         ws.workspace.duplicate(Path::new("/absolute.txt")),
         Err(CoreError::OutsideWorkspace(_))
+    ));
+}
+
+#[test]
+fn read_bytes_reads_raw_files_and_enforces_limits() {
+    let ws = TempWorkspace::new("read-bytes");
+    let bytes = [0u8, 1, 2, 255, 10];
+    fs::write(ws.root.join("blob.bin"), bytes).unwrap();
+    assert_eq!(
+        ws.workspace.read_bytes(Path::new("blob.bin")).unwrap(),
+        bytes
+    );
+    assert!(matches!(
+        ws.workspace.read_bytes(Path::new("missing.bin")),
+        Err(CoreError::NotFound(_))
+    ));
+    ws.workspace.create_dir(Path::new("dir")).unwrap();
+    assert!(matches!(
+        ws.workspace.read_bytes(Path::new("dir")),
+        Err(CoreError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        ws.workspace.read_bytes(Path::new("../outside.bin")),
+        Err(CoreError::OutsideWorkspace(_))
+    ));
+
+    let path = ws.root.join("blob.bin");
+    assert_eq!(read_bytes_with_limit(&path, 5).unwrap(), bytes);
+    assert!(matches!(
+        read_bytes_with_limit(&path, 4),
+        Err(CoreError::TooLarge(_))
     ));
 }

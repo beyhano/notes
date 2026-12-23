@@ -22,6 +22,8 @@ pub enum CoreError {
     AlreadyExists(String),
     /// A required external PDF tool is not available.
     PdfToolMissing(String),
+    /// A page number is outside the document's valid page range.
+    InvalidPage(usize),
     /// A document could not be parsed.
     Parse(String),
 }
@@ -39,6 +41,7 @@ impl fmt::Display for CoreError {
             Self::InvalidPath(path) => write!(f, "invalid path: {path}"),
             Self::AlreadyExists(path) => write!(f, "path already exists: {path}"),
             Self::PdfToolMissing(tool) => write!(f, "required PDF tool is missing: {tool}"),
+            Self::InvalidPage(page) => write!(f, "page number out of range: {page}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
         }
     }

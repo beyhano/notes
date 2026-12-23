@@ -11,6 +11,10 @@ pub enum FileKind {
     Html,
     Pdf,
     Plain,
+    Docx,
+    Xlsx,
+    Pptx,
+    Csv,
 }
 
 impl FileKind {
@@ -24,6 +28,10 @@ impl FileKind {
             Some("md" | "markdown") => Self::Markdown,
             Some("html" | "htm") => Self::Html,
             Some("pdf") => Self::Pdf,
+            Some("docx") => Self::Docx,
+            Some("xlsx") => Self::Xlsx,
+            Some("pptx") => Self::Pptx,
+            Some("csv") => Self::Csv,
             _ => Self::Plain,
         }
     }
@@ -34,6 +42,10 @@ impl FileKind {
             Self::Html => tr(language, TextKey::FileKindHtml),
             Self::Pdf => tr(language, TextKey::FileKindPdf),
             Self::Plain => tr(language, TextKey::FileKindPlain),
+            Self::Docx => tr(language, TextKey::FileKindDocx),
+            Self::Xlsx => tr(language, TextKey::FileKindXlsx),
+            Self::Pptx => tr(language, TextKey::FileKindPptx),
+            Self::Csv => tr(language, TextKey::FileKindCsv),
         }
     }
 }
@@ -146,11 +158,24 @@ mod tests {
         assert_eq!(FileKind::from_path(Path::new("page.html")), FileKind::Html);
         assert_eq!(FileKind::from_path(Path::new("page.HTM")), FileKind::Html);
         assert_eq!(FileKind::from_path(Path::new("doc.pdf")), FileKind::Pdf);
+        assert_eq!(FileKind::from_path(Path::new("doc.docx")), FileKind::Docx);
+        assert_eq!(FileKind::from_path(Path::new("doc.DOCX")), FileKind::Docx);
+        assert_eq!(FileKind::from_path(Path::new("book.xlsx")), FileKind::Xlsx);
+        assert_eq!(FileKind::from_path(Path::new("deck.pptx")), FileKind::Pptx);
+        assert_eq!(FileKind::from_path(Path::new("data.csv")), FileKind::Csv);
+        assert_eq!(FileKind::from_path(Path::new("data.CSV")), FileKind::Csv);
         assert_eq!(FileKind::from_path(Path::new("main.rs")), FileKind::Plain);
         assert_eq!(FileKind::from_path(Path::new("README")), FileKind::Plain);
         assert_eq!(FileKind::Plain.label(Language::English), "Plain text");
         assert_eq!(FileKind::Plain.label(Language::Turkish), "Düz metin");
         assert_eq!(FileKind::Plain.label(Language::German), "Nur Text");
+        assert_eq!(FileKind::Docx.label(Language::English), "Word Document");
+        assert_eq!(FileKind::Docx.label(Language::Turkish), "Word Belgesi");
+        assert_eq!(FileKind::Xlsx.label(Language::German), "Excel-Tabelle");
+        assert_eq!(FileKind::Pptx.label(Language::Turkish), "PowerPoint Sunumu");
+        assert_eq!(FileKind::Csv.label(Language::English), "CSV Spreadsheet");
+        assert_eq!(FileKind::Csv.label(Language::Turkish), "CSV Tablosu");
+        assert_eq!(FileKind::Csv.label(Language::German), "CSV-Tabelle");
     }
 
     #[test]

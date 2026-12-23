@@ -430,6 +430,10 @@ fn file_icon(path: &Path) -> &'static str {
         FileKind::Html => "<>",
         FileKind::Pdf => "P",
         FileKind::Plain => "·",
+        FileKind::Docx => "W",
+        FileKind::Xlsx => "X",
+        FileKind::Pptx => "S",
+        FileKind::Csv => "C",
     }
 }
 

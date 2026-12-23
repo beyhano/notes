@@ -375,6 +375,7 @@ impl PreviewRenderer<'_> {
 
         let mut table = div()
             .w_full()
+            .min_w(px(columns as f32 * 120.0))
             .flex()
             .flex_col()
             .border_1()
@@ -421,7 +422,12 @@ impl PreviewRenderer<'_> {
         for (row_index, row) in rows.iter().enumerate() {
             table = table.child(render_row(row, false, &format!("{id}-row-{row_index}")));
         }
-        table.into_any_element()
+        div()
+            .id(format!("{id}-table-scroll"))
+            .w_full()
+            .overflow_x_scroll()
+            .child(table)
+            .into_any_element()
     }
 
     fn render_inlines(&self, inlines: &[Inline], id: &str) -> AnyElement {
