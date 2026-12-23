@@ -4,7 +4,7 @@
 
 - Rust + GPUI 0.3 desktop note-taking application with a VS Code-like interface.
 - Users open a folder (workspace); notes live as real `.md` files on disk. No database.
-- File tree shows all files. `.md/.markdown` open in editor + live preview; `.html/.htm` in structural preview; `.pdf` rasterized preview; other files open as plain text.
+- File tree shows directories and only readable/supported files (`.md/.markdown`, `.html/.htm`, `.pdf`, and text files). Binary/archive/executable files (zip, exe, images, media, etc.) are hidden. `.md/.markdown` open in editor + live preview; `.html/.htm` in structural preview; `.pdf` rasterized preview; other text files open as plain text.
 - UI: activity bar, sidebar file tree, tab bar, split editor/preview, status bar, search, theme selection, command palette (Ctrl+P), keyboard shortcuts.
 - Saving is explicit via Ctrl+S, with dirty indicator and unsaved-changes prompt on close.
 - Target: desktop cross-platform (Linux Wayland/X11 primary), poppler required for PDF.
@@ -43,6 +43,10 @@
 | D10 | Theme and last-opened folder persisted in `~/.config/notes/config.json` | In-memory only; workspace-local config | Simple persistence of user preferences. |
 | D11 | Local relative images only; `http(s)` images shown as alt + URL | Load remote images | MVP has no network. |
 | D12 | Command palette matches file names by prefix/substring | Fuzzy matching | Simple and predictable. |
+| D13 | File tree/palette list only readable/supported files; binary/archive/executable files hidden | Show everything and fail on open | User request: only readable files should appear. PDF stays visible despite being binary because it is supported. |
+| D14 | Sidebar width and editor/preview split ratio are drag-resizable and persisted | Fixed widths | User reported split panes could not be resized; persisted layout keeps preference across sessions. |
+| D15 | Markdown formatting toolbar + shortcuts operate on selection (no WYSIWYG) | WYSIWYG editor; shortcuts only | User chose toolbar + shortcuts; WYSIWYG in GPUI would require rewriting the editor. Formatting stays plain markdown, preview shows the result. |
+| D16 | Custom right-click context menus for tree, tabs, and editor + tree multi-select | Toolbar-only actions | User requested right-click menus and more features; GPUI has no built-in context menu, so an overlay at pointer position is used. |
 
 ## Architecture
 
@@ -115,12 +119,15 @@ Case-insensitive substring search across text files in the workspace; results ar
 - **Layout**: narrow activity bar (Files, Search, Theme); sidebar (file tree or search panel); tab bar; content area; status bar.
 - **Content area**: `.md` → editor + preview split (toggleable); `.html`/`.pdf` → full-area preview; plain text → editor only.
 - **GPUI entities**: `AppShell` (workspace, tabs, active tab, theme, focus), `FileTree` (lazy-expanded nodes), `Editor` (multiline `EntityInputHandler`: cursor, selection, scroll, undo/redo, clipboard), `Preview`, `PdfView` (page images, page/zoom controls), `CommandPalette`, `SearchPanel`, `StatusBar`.
-- **File tree**: click folder to expand/collapse; click file to open; new file/folder, rename, delete; refresh affected node after operations. `.git` and `target` hidden by default.
+- **File tree**: click folder to expand/collapse; click file to open; new file/folder, rename, delete; refresh affected node after operations. `.git` and `target` hidden by default; binary/archive/executable files are hidden (only readable/supported files are listed).
 - **Tabs**: active highlight, dirty dot, close via × or middle click; unsaved close opens Save / Don't Save / Cancel modal.
 - **Editor**: plain text with basic line-based markdown highlighting (headings, code fences, bold/italic, links).
+- **Markdown formatting toolbar**: buttons above the editor (Bold, Italic, Strikethrough, Inline Code, H1–H3, Bullet/Numbered/Task List, Quote, Code Block, Link) that insert or toggle markdown syntax on the selection; shortcuts Ctrl/Cmd+B (Bold in editor; sidebar toggle outside), Ctrl/Cmd+I (Italic), Ctrl/Cmd+K (Link).
 - **Command palette (Ctrl+P)**: file-name prefix/substring matching plus fixed commands (Open Folder, Toggle Theme, Toggle Sidebar).
 - **Search panel**: query box, results list, click opens file at line.
-- **Theme**: light/dark palettes; settings persisted in `~/.config/notes/config.json` (theme + last-opened folder).
+- **Context menus (right-click)**: custom overlay at the pointer, closed by clicking outside or Escape. File tree: Open, New File/Folder, Rename, Duplicate, Copy Path/Name, Reveal in file manager, Refresh, Delete; multi-select via Ctrl/Cmd+click and Shift+click with bulk delete/duplicate. Tab bar: Close, Close Others, Close All, Copy Path. Editor: Cut/Copy/Paste/Select All and formatting actions.
+- **Theme**: light/dark palettes; settings persisted in `~/.config/notes/config.json` (theme, last-opened folder, sidebar width, editor/preview split ratio).
+- **Resizable panes**: draggable vertical dividers resize the sidebar and the editor/preview split; sizes are clamped and persisted in config.
 - **Shortcuts**: Ctrl+S save, Ctrl+P palette, Ctrl+N new file, Ctrl+W close tab, Ctrl+Tab next tab, Ctrl+Shift+F search, Ctrl+B sidebar, Ctrl+E preview pane, Ctrl+Shift+T theme.
 - **Welcome screen**: when no folder is open, show an "Open Folder" button using GPUI's native `App::prompt_for_paths` (no extra dialog crate).
 

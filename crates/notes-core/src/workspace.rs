@@ -1,7 +1,7 @@
 //! Workspace storage: backend trait, local filesystem backend, and path-safe operations.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -43,6 +43,8 @@ pub trait WorkspaceBackend {
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     fn delete(&self, path: &Path) -> Result<()>;
+    /// Duplicates a file or directory in the same parent with a unique copy name.
+    fn duplicate(&self, path: &Path) -> Result<PathBuf>;
     fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
         self.search_cancellable(query, &AtomicBool::new(false))
     }
@@ -112,6 +114,62 @@ pub fn read_text_with_limit(path: &Path, limit: usize) -> Result<String> {
     read_text_at(path, path, limit)
 }
 
+const SNIFF_BYTES: usize = 8 * 1024;
+
+const BINARY_EXTENSIONS: &[&str] = &[
+    "zip", "exe", "dll", "so", "dylib", "bin", "o", "a", "class", "jar", "wasm", "7z", "rar", "gz",
+    "bz2", "xz", "tar", "zst", "tgz", "tbz2", "txz", "cbz", "cbr", "png", "jpg", "jpeg", "gif",
+    "webp", "bmp", "ico", "psd", "mp3", "mp4", "mkv", "mov", "avi", "wav", "flac", "ogg", "opus",
+    "aac", "wma", "mid", "midi", "webm", "flv", "wmv", "mpg", "mpeg", "3gp", "sqlite", "db", "ttf",
+    "otf", "ttc", "woff", "woff2", "eot", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub",
+    "iso", "dmg", "msi", "apk", "deb", "rpm", "doc", "xls", "ppt", "bat", "cmd", "com", "scr",
+];
+
+/// Returns whether a workspace file should be shown in the file tree/palette.
+///
+/// Directories are handled by callers. PDFs are supported explicitly despite
+/// being binary; known binary/archive/executable extensions are rejected
+/// outright, and remaining files are accepted only when their initial bytes
+/// look like UTF-8 text without NUL bytes.
+pub fn is_readable_file(path: &Path) -> bool {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    if let Some(ext) = extension.as_deref() {
+        if ext == "pdf" {
+            return true;
+        }
+        if BINARY_EXTENSIONS.contains(&ext) {
+            return false;
+        }
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buffer = [0u8; SNIFF_BYTES];
+    let read = match file.read(&mut buffer) {
+        Ok(read) => read,
+        Err(_) => return false,
+    };
+    let chunk = &buffer[..read];
+    if chunk.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(chunk) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none(),
+    }
+}
+
 /// `std::fs`-backed workspace backend.
 #[derive(Debug)]
 pub struct LocalFsBackend {
@@ -163,6 +221,60 @@ impl LocalFsBackend {
             return Err(CoreError::from_io(dest, err));
         }
         Ok(())
+    }
+
+    fn duplicate_candidate(relative: &Path, is_dir: bool, counter: u32) -> PathBuf {
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        if is_dir {
+            let name = relative
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let suffix = if counter <= 1 {
+                String::new()
+            } else {
+                format!(" {counter}")
+            };
+            return parent.join(format!("{name} copy{suffix}"));
+        }
+        let stem = relative
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let extension = relative
+            .extension()
+            .map(|ext| format!(".{}", ext.to_string_lossy()))
+            .unwrap_or_default();
+        let suffix = if counter <= 1 {
+            String::new()
+        } else {
+            format!(" {counter}")
+        };
+        parent.join(format!("{stem} copy{suffix}{extension}"))
+    }
+
+    fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
+        let copy_result = (|| -> Result<()> {
+            fs::create_dir_all(destination).map_err(|err| CoreError::from_io(destination, err))?;
+            let entries = fs::read_dir(source).map_err(|err| CoreError::from_io(source, err))?;
+            for entry in entries {
+                let entry = entry.map_err(CoreError::Io)?;
+                let file_type = entry.file_type().map_err(CoreError::Io)?;
+                let source_child = entry.path();
+                let destination_child = destination.join(entry.file_name());
+                if file_type.is_dir() {
+                    Self::copy_dir_recursive(&source_child, &destination_child)?;
+                } else if file_type.is_file() {
+                    fs::copy(&source_child, &destination_child)
+                        .map_err(|err| CoreError::from_io(&source_child, err))?;
+                }
+            }
+            Ok(())
+        })();
+        if copy_result.is_err() {
+            let _ = fs::remove_dir_all(destination);
+        }
+        copy_result
     }
 
     fn skip_dir_name(name: &str) -> bool {
@@ -278,7 +390,7 @@ impl LocalFsBackend {
                 }
                 let child_relative = relative_dir.join(name.as_ref());
                 let _ = self.collect_files(&entry.path(), &child_relative, files);
-            } else if file_type.is_file() {
+            } else if file_type.is_file() && is_readable_file(&entry.path()) {
                 files.push(relative_dir.join(name.as_ref()));
             }
         }
@@ -295,6 +407,9 @@ impl WorkspaceBackend for LocalFsBackend {
             let entry = entry.map_err(CoreError::Io)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if !is_dir && !is_readable_file(&entry.path()) {
+                continue;
+            }
             entries.push(DirEntry {
                 path: relative.join(&name),
                 name,
@@ -353,6 +468,32 @@ impl WorkspaceBackend for LocalFsBackend {
         } else {
             fs::remove_file(&target).map_err(|err| CoreError::from_io(&target, err))
         }
+    }
+
+    fn duplicate(&self, path: &Path) -> Result<PathBuf> {
+        let relative = normalize_non_empty(path)?;
+        let source = self.root.join(&relative);
+        let metadata = fs::metadata(&source).map_err(|err| CoreError::from_io(&source, err))?;
+        let is_dir = metadata.is_dir();
+        if !is_dir && !metadata.is_file() {
+            return Err(CoreError::InvalidPath(relative.display().to_string()));
+        }
+        let mut counter = 1u32;
+        let mut candidate = Self::duplicate_candidate(&relative, is_dir, counter);
+        while self.root.join(&candidate).exists() {
+            counter = counter.saturating_add(1);
+            if counter > 10_000 {
+                return Err(CoreError::AlreadyExists(candidate.display().to_string()));
+            }
+            candidate = Self::duplicate_candidate(&relative, is_dir, counter);
+        }
+        let destination = self.root.join(&candidate);
+        if is_dir {
+            Self::copy_dir_recursive(&source, &destination)?;
+        } else {
+            fs::copy(&source, &destination).map_err(|err| CoreError::from_io(&destination, err))?;
+        }
+        Ok(candidate)
     }
 
     fn search_cancellable(&self, query: &str, cancel: &AtomicBool) -> Result<Vec<SearchHit>> {
@@ -449,6 +590,12 @@ impl Workspace {
     pub fn delete(&self, path: &Path) -> Result<()> {
         let relative = normalize_non_empty(path)?;
         self.backend.delete(&relative)
+    }
+
+    /// Duplicates a file or directory in the same parent with a unique copy name.
+    pub fn duplicate(&self, path: &Path) -> Result<PathBuf> {
+        let relative = normalize_non_empty(path)?;
+        self.backend.duplicate(&relative)
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {

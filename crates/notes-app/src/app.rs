@@ -2,23 +2,31 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    IntoElement, MouseButton, PathPromptOptions, Render, Rgba, SharedString, Stateful, StyledText,
-    Subscription, Window, div, px,
+    App, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, Entity, FocusHandle,
+    Focusable, FontWeight, HighlightStyle, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Rgba, SharedString,
+    Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{CoreError, Document, SearchHit, Workspace, parse_html, parse_markdown};
 
-use crate::config::Config;
+use crate::config::{
+    Config, DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, clamp_preview_ratio,
+    clamp_sidebar_width,
+};
+use crate::context_menu::{self, ContextAction, ContextMenuState, ContextTarget};
 use crate::editor::{Editor, EditorEvent, EditorSyntax, PromptInput};
+use crate::format::FormatAction;
 use crate::keymap::{
-    CancelPrompt, CloseTab, FocusSearch, NewFile, NextTab, OpenFolder, OpenPalette, PaletteDown,
-    PaletteUp, PrevTab, Save, SubmitPrompt, TogglePreview, ToggleSidebar, ToggleTheme,
+    CancelPrompt, CloseContextMenu, CloseTab, FocusSearch, NewFile, NextTab, OpenFolder,
+    OpenPalette, PaletteDown, PaletteUp, PrevTab, Save, SubmitPrompt, TogglePreview, ToggleSidebar,
+    ToggleTheme,
 };
 use crate::palette::{self, MAX_PALETTE_ITEMS, PaletteAction, PaletteItem};
 use crate::pdf_view::{PdfView, PdfViewEvent};
@@ -36,13 +44,84 @@ enum SidebarView {
     Search,
 }
 
+const ACTIVITY_BAR_WIDTH: f32 = 44.0;
+const MAIN_MIN_WIDTH: f32 = 320.0;
+const DIVIDER_WIDTH: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneDragKind {
+    Sidebar,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaneDrag {
+    kind: PaneDragKind,
+    start_x: Pixels,
+    start_value: f32,
+    available_width: f32,
+}
+
+fn max_sidebar_width(viewport_width: f32) -> f32 {
+    if !viewport_width.is_finite() {
+        return MAX_SIDEBAR_WIDTH;
+    }
+    let available = viewport_width - ACTIVITY_BAR_WIDTH - MAIN_MIN_WIDTH - DIVIDER_WIDTH;
+    available.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+}
+
+fn effective_sidebar_width(width: f32, viewport_width: f32) -> f32 {
+    let upper = max_sidebar_width(viewport_width);
+    let width = if width.is_finite() {
+        width
+    } else {
+        DEFAULT_SIDEBAR_WIDTH
+    };
+    width.clamp(MIN_SIDEBAR_WIDTH, upper)
+}
+
+fn preview_split_width(viewport_width: f32, sidebar_visible: bool, sidebar_width: f32) -> f32 {
+    let mut width = viewport_width - ACTIVITY_BAR_WIDTH;
+    if sidebar_visible {
+        width -= effective_sidebar_width(sidebar_width, viewport_width) + DIVIDER_WIDTH;
+    }
+    (width - DIVIDER_WIDTH).max(1.0)
+}
+
+fn apply_sidebar_drag(start_width: f32, delta_x: f32, max_width: f32) -> f32 {
+    let start = if start_width.is_finite() {
+        start_width
+    } else {
+        DEFAULT_SIDEBAR_WIDTH
+    };
+    let candidate = start + delta_x;
+    if !candidate.is_finite() {
+        return clamp_sidebar_width(start);
+    }
+    let upper = if max_width.is_finite() {
+        max_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    } else {
+        MAX_SIDEBAR_WIDTH
+    };
+    candidate.clamp(MIN_SIDEBAR_WIDTH, upper)
+}
+
+fn apply_preview_drag(start_ratio: f32, delta_x: f32, available_width: f32) -> f32 {
+    let start = clamp_preview_ratio(start_ratio);
+    if !delta_x.is_finite() || !available_width.is_finite() || available_width <= 0.0 {
+        return start;
+    }
+    clamp_preview_ratio(start + delta_x / available_width)
+}
+
 #[derive(Clone, Debug)]
 enum Modal {
     NewFile { dir: PathBuf },
     NewFolder { dir: PathBuf },
     Rename { path: PathBuf },
-    DeleteConfirm { path: PathBuf },
+    DeleteConfirm { paths: Vec<PathBuf> },
     UnsavedCloseTab { path: PathBuf },
+    UnsavedBulkClose { paths: Vec<PathBuf> },
     UnsavedQuit,
 }
 
@@ -65,8 +144,11 @@ pub struct AppShell {
     theme: Theme,
     config: Config,
     sidebar_visible: bool,
+    sidebar_width: f32,
     sidebar_view: SidebarView,
     preview_visible: bool,
+    preview_ratio: f32,
+    drag: Option<PaneDrag>,
     search_input: Entity<PromptInput>,
     search_query: String,
     search_results: Vec<SearchHit>,
@@ -83,6 +165,7 @@ pub struct AppShell {
     last_error: Option<String>,
     pdf_error: Option<String>,
     modal: Option<Modal>,
+    context_menu: Option<ContextMenuState>,
     prompt_input: Option<Entity<PromptInput>>,
     allow_close: bool,
     focus_handle: FocusHandle,
@@ -154,6 +237,8 @@ impl AppShell {
         });
 
         let focus_handle = cx.focus_handle();
+        let sidebar_width = clamp_sidebar_width(config.sidebar_width);
+        let preview_ratio = clamp_preview_ratio(config.preview_ratio);
         let mut shell = Self {
             workspace: None,
             tree,
@@ -173,8 +258,11 @@ impl AppShell {
             theme,
             config,
             sidebar_visible: true,
+            sidebar_width,
             sidebar_view: SidebarView::Files,
             preview_visible: true,
+            preview_ratio,
+            drag: None,
             search_input,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -191,6 +279,7 @@ impl AppShell {
             last_error: None,
             pdf_error: None,
             modal: None,
+            context_menu: None,
             prompt_input: None,
             allow_close: false,
             focus_handle,
@@ -232,7 +321,9 @@ impl AppShell {
         self.reset_preview(cx);
         self.clear_pdf_view(cx);
         self.modal = None;
+        self.context_menu = None;
         self.prompt_input = None;
+        self.drag = None;
         self.allow_close = false;
         self.sidebar_visible = true;
         self.sidebar_view = SidebarView::Files;
@@ -279,11 +370,72 @@ impl AppShell {
                         .update(cx, |tree, cx| tree.toggle_dir(path, workspace, cx));
                 }
             }
+            FileTreeEvent::ContextMenu {
+                position,
+                selection,
+                primary,
+                is_dir,
+            } => {
+                self.open_tree_context_menu(
+                    *position,
+                    selection.clone(),
+                    primary.clone(),
+                    *is_dir,
+                    window,
+                    cx,
+                );
+            }
             FileTreeEvent::Error(message) => {
                 self.last_error = Some(message.clone());
                 cx.notify();
             }
         }
+    }
+
+    fn open_tree_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        selection: Vec<PathBuf>,
+        primary: PathBuf,
+        is_dir: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.palette_input.is_some() {
+            return;
+        }
+        if let Some(existing) = self.context_menu.as_ref() {
+            let viewport_width = window.viewport_size().width.as_f32();
+            let viewport_height = window.viewport_size().height.as_f32();
+            let existing_position = context_menu::clamped_menu_position(
+                existing.position,
+                existing.items.len(),
+                viewport_width,
+                viewport_height,
+            );
+            let (width, height) = context_menu::estimated_menu_size(existing.items.len());
+            let x = position.x.as_f32();
+            let y = position.y.as_f32();
+            if x >= existing_position.x.as_f32()
+                && x <= existing_position.x.as_f32() + width
+                && y >= existing_position.y.as_f32()
+                && y <= existing_position.y.as_f32() + height
+            {
+                return;
+            }
+        }
+        let target = ContextTarget::Tree {
+            selection,
+            primary,
+            is_dir,
+        };
+        let items = context_menu::items_for_target(&target);
+        self.context_menu = Some(ContextMenuState {
+            position,
+            items,
+            target,
+        });
+        cx.notify();
     }
 
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,8 +509,11 @@ impl AppShell {
             let subscription = cx.subscribe_in(
                 &editor,
                 window,
-                |this, editor: &Entity<Editor>, _event: &EditorEvent, _window, cx| {
-                    this.on_editor_changed(editor, cx);
+                |this, editor: &Entity<Editor>, event: &EditorEvent, _window, cx| match event {
+                    EditorEvent::Changed => this.on_editor_changed(editor, cx),
+                    EditorEvent::ContextMenu(position) => {
+                        this.open_editor_context_menu(*position, editor, cx);
+                    }
                 },
             );
             self.editors.insert(path.clone(), editor);
@@ -757,6 +912,7 @@ impl AppShell {
         if self.modal.is_some() {
             return;
         }
+        self.context_menu = None;
         if let Some(input) = self.palette_input.clone() {
             window.focus(&input.focus_handle(cx), cx);
             cx.notify();
@@ -843,6 +999,7 @@ impl AppShell {
             return;
         }
         self.active_tab = Some(index);
+        self.context_menu = None;
         self.sync_tree_selection(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
@@ -856,12 +1013,7 @@ impl AppShell {
         let was_active = self.active_tab == Some(index);
         let path = self.tabs[index].path.clone();
         tabs::close_tab(&mut self.tabs, &mut self.active_tab, index);
-        self.editors.remove(&path);
-        self.editor_subscriptions.remove(&path);
-        self.saved_contents.remove(&path);
-        self.markdown_requested.remove(&path);
-        self.markdown_documents.remove(&path);
-        self.html_cache.remove(&path);
+        self.cleanup_tab_state(&path);
         self.sync_tree_selection(cx);
         if was_active {
             self.update_preview_for_active_tab(cx);
@@ -880,6 +1032,144 @@ impl AppShell {
         } else {
             self.close_tab_at(index, window, cx);
         }
+    }
+
+    fn cleanup_tab_state(&mut self, path: &Path) {
+        self.editors.remove(path);
+        self.editor_subscriptions.remove(path);
+        self.saved_contents.remove(path);
+        self.markdown_requested.remove(path);
+        self.markdown_documents.remove(path);
+        self.html_cache.remove(path);
+    }
+
+    fn force_close_tab_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|tab| paths.contains(&tab.path))
+            .map(|tab| tab.path.clone())
+            .collect();
+        if target_paths.is_empty() {
+            return;
+        }
+        let active_path = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.path.clone());
+        let closes_active = active_path
+            .as_ref()
+            .is_some_and(|path| target_paths.contains(path));
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| target_paths.contains(&tab.path))
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices.into_iter().rev() {
+            let path = self.tabs[index].path.clone();
+            tabs::close_tab(&mut self.tabs, &mut self.active_tab, index);
+            self.cleanup_tab_state(&path);
+        }
+        self.sync_tree_selection(cx);
+        if closes_active {
+            self.update_preview_for_active_tab(cx);
+        }
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_tab_paths_with_prompt(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|tab| paths.contains(&tab.path))
+            .map(|tab| tab.path.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let any_dirty = self
+            .tabs
+            .iter()
+            .any(|tab| targets.contains(&tab.path) && tab.dirty);
+        if any_dirty {
+            self.open_confirm_modal(Modal::UnsavedBulkClose { paths: targets }, window, cx);
+        } else {
+            let count = targets.len();
+            self.force_close_tab_paths(&targets, window, cx);
+            self.last_error = None;
+            self.status_message = Some(if count == 1 {
+                "Closed 1 tab".to_string()
+            } else {
+                format!("Closed {count} tabs")
+            });
+            cx.notify();
+        }
+    }
+
+    fn open_tab_context_menu(
+        &mut self,
+        path: PathBuf,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.palette_input.is_some() {
+            return;
+        }
+        if !self.tabs.iter().any(|tab| tab.path == path) {
+            return;
+        }
+        let target = ContextTarget::Tab { path };
+        let items = context_menu::items_for_target(&target);
+        self.context_menu = Some(ContextMenuState {
+            position,
+            items,
+            target,
+        });
+        cx.notify();
+    }
+
+    fn open_editor_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.palette_input.is_some() {
+            return;
+        }
+        let Some(path) = self
+            .editors
+            .iter()
+            .find_map(|(path, candidate)| (candidate == editor).then(|| path.clone()))
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.path == path) else {
+            return;
+        };
+        let items = context_menu::editor_menu_items(
+            tab.kind == FileKind::Markdown,
+            editor.read(cx).is_read_only(),
+        );
+        self.context_menu = Some(ContextMenuState {
+            position,
+            items,
+            target: ContextTarget::Editor,
+        });
+        cx.notify();
     }
 
     fn sync_tree_selection(&self, cx: &mut Context<Self>) {
@@ -1033,37 +1323,352 @@ impl AppShell {
     }
 
     fn start_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node) = self.tree.read(cx).selected_node().cloned() else {
+        let selected = self.tree.read(cx).selected_paths();
+        if selected.len() > 1 {
+            self.last_error = None;
+            self.status_message = Some("Select a single file or folder to rename".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(path) = selected.into_iter().next() else {
             self.last_error = None;
             self.status_message = Some("Select a file or folder to rename".to_string());
             cx.notify();
             return;
         };
-        if node.path.as_os_str().is_empty() {
+        self.start_rename_for(path, window, cx);
+    }
+
+    fn start_rename_for(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path.as_os_str().is_empty() {
             self.last_error = Some("Cannot rename the workspace root".to_string());
             cx.notify();
             return;
         }
-        let name = node
-            .path
+        let name = path
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        self.open_text_modal(Modal::Rename { path: node.path }, &name, window, cx);
+        self.open_text_modal(Modal::Rename { path }, &name, window, cx);
     }
 
     fn start_delete_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.tree.read(cx).selected_path().map(Path::to_path_buf) else {
+        let paths = self.tree.read(cx).selected_paths();
+        if paths.is_empty() {
             self.last_error = None;
             self.status_message = Some("Select a file or folder to delete".to_string());
             cx.notify();
             return;
-        };
-        if path.as_os_str().is_empty() {
+        }
+        if paths.iter().any(|path| path.as_os_str().is_empty()) {
             self.last_error = Some("Cannot delete the workspace root".to_string());
             cx.notify();
             return;
         }
-        self.open_confirm_modal(Modal::DeleteConfirm { path }, window, cx);
+        self.open_confirm_modal(Modal::DeleteConfirm { paths }, window, cx);
+    }
+
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn execute_context_action(
+        &mut self,
+        action: ContextAction,
+        target: ContextTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ContextTarget::Tree {
+                selection,
+                primary,
+                is_dir,
+            } => {
+                self.execute_tree_context_action(action, selection, primary, is_dir, window, cx);
+            }
+            ContextTarget::Tab { path } => {
+                self.execute_tab_context_action(action, path, window, cx);
+            }
+            ContextTarget::Editor => {
+                self.execute_editor_context_action(action, window, cx);
+            }
+        }
+    }
+
+    fn execute_tree_context_action(
+        &mut self,
+        action: ContextAction,
+        selection: Vec<PathBuf>,
+        primary: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextAction::Open => {
+                if is_dir {
+                    if let Some(workspace) = self.workspace.as_ref() {
+                        self.tree
+                            .update(cx, |tree, cx| tree.toggle_dir(&primary, workspace, cx));
+                    }
+                } else {
+                    self.open_file(primary, window, cx);
+                }
+            }
+            ContextAction::NewFile => {
+                if self.workspace.is_none() {
+                    self.status_message = Some("Open a folder first".to_string());
+                    self.last_error = None;
+                    cx.notify();
+                    return;
+                }
+                let dir = context_new_target_dir(&selection, &primary, is_dir);
+                self.open_text_modal(Modal::NewFile { dir }, "", window, cx);
+            }
+            ContextAction::NewFolder => {
+                if self.workspace.is_none() {
+                    self.status_message = Some("Open a folder first".to_string());
+                    self.last_error = None;
+                    cx.notify();
+                    return;
+                }
+                let dir = context_new_target_dir(&selection, &primary, is_dir);
+                self.open_text_modal(Modal::NewFolder { dir }, "", window, cx);
+            }
+            ContextAction::Rename => {
+                if selection.len() <= 1 {
+                    self.start_rename_for(primary, window, cx);
+                }
+            }
+            ContextAction::Delete => {
+                if selection.is_empty() {
+                    return;
+                }
+                self.open_confirm_modal(Modal::DeleteConfirm { paths: selection }, window, cx);
+            }
+            ContextAction::Duplicate => {
+                self.duplicate_selection(selection, primary, cx);
+            }
+            ContextAction::CopyPath => {
+                let path = primary.display().to_string();
+                self.copy_text_to_clipboard(path.clone(), format!("Copied path: {path}"), cx);
+            }
+            ContextAction::CopyName => {
+                let name = primary.file_name().map_or_else(
+                    || primary.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                self.copy_text_to_clipboard(name.clone(), format!("Copied name: {name}"), cx);
+            }
+            ContextAction::CopyPaths => {
+                let text = selection
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let count = selection.len();
+                self.copy_text_to_clipboard(text, format!("Copied {count} paths"), cx);
+            }
+            ContextAction::Refresh => {
+                self.refresh_tree(cx);
+                self.last_error = None;
+                self.status_message = Some("Refreshed".to_string());
+                cx.notify();
+            }
+            ContextAction::Reveal => {
+                self.reveal_path(&primary, cx);
+            }
+            ContextAction::Close
+            | ContextAction::CloseOthers
+            | ContextAction::CloseAll
+            | ContextAction::Cut
+            | ContextAction::Copy
+            | ContextAction::Paste
+            | ContextAction::SelectAll
+            | ContextAction::Format(_) => {}
+        }
+    }
+
+    fn execute_tab_context_action(
+        &mut self,
+        action: ContextAction,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextAction::Close => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+                    self.request_close_tab(index, window, cx);
+                }
+            }
+            ContextAction::CloseOthers => {
+                if !self.tabs.iter().any(|tab| tab.path == path) {
+                    return;
+                }
+                let tab_paths: Vec<PathBuf> =
+                    self.tabs.iter().map(|tab| tab.path.clone()).collect();
+                let targets = context_menu::close_others_paths(&tab_paths, &path);
+                self.close_tab_paths_with_prompt(targets, window, cx);
+            }
+            ContextAction::CloseAll => {
+                let tab_paths: Vec<PathBuf> =
+                    self.tabs.iter().map(|tab| tab.path.clone()).collect();
+                let targets = context_menu::close_all_paths(&tab_paths);
+                self.close_tab_paths_with_prompt(targets, window, cx);
+            }
+            ContextAction::CopyPath => {
+                let path_text = path.display().to_string();
+                self.copy_text_to_clipboard(
+                    path_text.clone(),
+                    format!("Copied path: {path_text}"),
+                    cx,
+                );
+            }
+            ContextAction::CopyName => {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                self.copy_text_to_clipboard(name.clone(), format!("Copied name: {name}"), cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_editor_context_action(
+        &mut self,
+        action: ContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(editor) = self.editors.get(&tab.path).cloned() else {
+            return;
+        };
+        window.focus(&editor.focus_handle(cx), cx);
+        match action {
+            ContextAction::Cut => {
+                editor.update(cx, |editor, cx| editor.cut_selection(window, cx));
+            }
+            ContextAction::Copy => {
+                editor.update(cx, |editor, cx| editor.copy_selection(cx));
+            }
+            ContextAction::Paste => {
+                editor.update(cx, |editor, cx| editor.paste_clipboard(window, cx));
+            }
+            ContextAction::SelectAll => {
+                editor.update(cx, |editor, cx| editor.select_all_text(window, cx));
+            }
+            ContextAction::Format(format_action) => {
+                editor.update(cx, |editor, cx| {
+                    editor.apply_format(format_action, window, cx);
+                });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn duplicate_selection(
+        &mut self,
+        paths: Vec<PathBuf>,
+        primary: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.is_none() {
+            self.status_message = Some("Open a folder first".to_string());
+            self.last_error = None;
+            cx.notify();
+            return;
+        }
+        let mut created = Vec::new();
+        let mut primary_copy = None;
+        let mut first_error = None;
+        if let Some(workspace) = self.workspace.as_ref() {
+            for path in &paths {
+                match workspace.duplicate(path) {
+                    Ok(new_path) => {
+                        if path == &primary {
+                            primary_copy = Some(new_path.clone());
+                        }
+                        created.push(new_path);
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error =
+                                Some(format!("Could not duplicate {}: {err}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        if !created.is_empty() {
+            self.refresh_tree(cx);
+            let selected = primary_copy.or_else(|| created.last().cloned());
+            self.tree
+                .update(cx, |tree, cx| tree.set_selected(selected, cx));
+            self.status_message = Some(match created.as_slice() {
+                [only] => format!("Duplicated as {}", only.display()),
+                _ => format!("Duplicated {} items", created.len()),
+            });
+        }
+        if let Some(err) = first_error {
+            self.last_error = Some(err);
+        } else if !created.is_empty() {
+            self.last_error = None;
+        }
+        cx.notify();
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String, status: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(status);
+        self.last_error = None;
+        cx.notify();
+    }
+
+    fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root() else {
+            self.last_error = Some("Open a folder first".to_string());
+            cx.notify();
+            return;
+        };
+        let absolute = root.join(path);
+        let directory = if absolute.is_dir() {
+            absolute
+        } else {
+            absolute
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.clone())
+        };
+        let command =
+            context_menu::reveal_command(&directory, context_menu::current_reveal_platform());
+        let Some((program, args)) = command.split_first() else {
+            self.last_error = Some("Could not build reveal command".to_string());
+            cx.notify();
+            return;
+        };
+        match Command::new(program).args(args).spawn() {
+            Ok(_) => {
+                self.last_error = None;
+                self.status_message = Some(format!("Revealed {}", directory.display()));
+            }
+            Err(err) => {
+                self.last_error = Some(format!("Could not reveal {}: {err}", directory.display()));
+            }
+        }
+        cx.notify();
     }
 
     fn open_text_modal(
@@ -1074,6 +1679,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.discard_palette();
+        self.context_menu = None;
         let theme = self.theme;
         let input = cx.new(|cx| PromptInput::new(initial, theme, cx));
         self.modal = Some(modal);
@@ -1085,6 +1691,7 @@ impl AppShell {
 
     fn open_confirm_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
         self.discard_palette();
+        self.context_menu = None;
         self.modal = Some(modal);
         self.prompt_input = None;
         self.last_error = None;
@@ -1120,7 +1727,10 @@ impl AppShell {
             Modal::NewFile { dir } => self.create_new_file(dir, name, window, cx),
             Modal::NewFolder { dir } => self.create_new_folder(dir, name, window, cx),
             Modal::Rename { path } => self.rename_path(path, name, window, cx),
-            Modal::DeleteConfirm { .. } | Modal::UnsavedCloseTab { .. } | Modal::UnsavedQuit => {}
+            Modal::DeleteConfirm { .. }
+            | Modal::UnsavedCloseTab { .. }
+            | Modal::UnsavedBulkClose { .. }
+            | Modal::UnsavedQuit => {}
         }
     }
 
@@ -1215,32 +1825,54 @@ impl AppShell {
     }
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Modal::DeleteConfirm { path }) = self.modal.clone() else {
+        let Some(Modal::DeleteConfirm { paths }) = self.modal.clone() else {
             return;
         };
-        if path.as_os_str().is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|path| path.as_os_str().is_empty()) {
             self.last_error = Some("Cannot delete the workspace root".to_string());
             cx.notify();
             return;
         }
-        match self.workspace_delete(&path) {
-            Ok(()) => {
-                self.remove_open_paths_under(&path);
-                self.modal = None;
-                self.prompt_input = None;
-                self.last_error = None;
-                self.refresh_tree(cx);
-                self.sync_tree_selection(cx);
-                self.update_preview_for_active_tab(cx);
-                self.restore_focus(window, cx);
-                self.status_message = Some(format!("Deleted {}", path.display()));
-                cx.notify();
-            }
-            Err(err) => {
-                self.last_error = Some(format!("Could not delete {}: {err}", path.display()));
-                cx.notify();
+        let mut deleted = 0usize;
+        let mut last_deleted: Option<PathBuf> = None;
+        let mut errors = Vec::new();
+        for path in &paths {
+            match self.workspace_delete(path) {
+                Ok(()) => {
+                    self.remove_open_paths_under(path);
+                    deleted += 1;
+                    last_deleted = Some(path.clone());
+                }
+                Err(err) => {
+                    errors.push(format!("Could not delete {}: {err}", path.display()));
+                }
             }
         }
+        if deleted > 0 {
+            self.modal = None;
+            self.prompt_input = None;
+            self.refresh_tree(cx);
+            self.sync_tree_selection(cx);
+            self.update_preview_for_active_tab(cx);
+            self.restore_focus(window, cx);
+            self.status_message = Some(if deleted == 1 {
+                last_deleted.map_or_else(
+                    || "Deleted 1 item".to_string(),
+                    |path| format!("Deleted {}", path.display()),
+                )
+            } else {
+                format!("Deleted {deleted} items")
+            });
+        }
+        if errors.is_empty() {
+            self.last_error = None;
+        } else {
+            self.last_error = Some(errors.join("; "));
+        }
+        cx.notify();
     }
 
     fn rename_open_paths(&mut self, old_path: &Path, new_path: &Path) {
@@ -1299,12 +1931,7 @@ impl AppShell {
         for index in indices.into_iter().rev() {
             let tab_path = self.tabs[index].path.clone();
             tabs::close_tab(&mut self.tabs, &mut self.active_tab, index);
-            self.editors.remove(&tab_path);
-            self.editor_subscriptions.remove(&tab_path);
-            self.saved_contents.remove(&tab_path);
-            self.markdown_requested.remove(&tab_path);
-            self.markdown_documents.remove(&tab_path);
-            self.html_cache.remove(&tab_path);
+            self.cleanup_tab_state(&tab_path);
         }
     }
 
@@ -1405,6 +2032,53 @@ impl AppShell {
         cx.notify();
     }
 
+    fn save_and_close_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::UnsavedBulkClose { paths }) = self.modal.clone() else {
+            return;
+        };
+        let dirty_paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|tab| paths.contains(&tab.path) && tab.dirty)
+            .map(|tab| tab.path.clone())
+            .collect();
+        for path in dirty_paths {
+            if let Err(err) = self.save_tab(&path, cx) {
+                self.last_error = Some(format!("Could not save {}: {err}", path.display()));
+                cx.notify();
+                return;
+            }
+        }
+        self.modal = None;
+        self.prompt_input = None;
+        self.last_error = None;
+        let count = paths.len();
+        self.force_close_tab_paths(&paths, window, cx);
+        self.status_message = Some(if count == 1 {
+            "Saved and closed 1 tab".to_string()
+        } else {
+            format!("Saved and closed {count} tabs")
+        });
+        cx.notify();
+    }
+
+    fn discard_and_close_bulk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::UnsavedBulkClose { paths }) = self.modal.clone() else {
+            return;
+        };
+        self.modal = None;
+        self.prompt_input = None;
+        self.last_error = None;
+        let count = paths.len();
+        self.force_close_tab_paths(&paths, window, cx);
+        self.status_message = Some(if count == 1 {
+            "Closed 1 tab without saving".to_string()
+        } else {
+            format!("Closed {count} tabs without saving")
+        });
+        cx.notify();
+    }
+
     fn save_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty_paths: Vec<PathBuf> = self
             .tabs
@@ -1446,6 +2120,7 @@ impl AppShell {
         }
         if !matches!(self.modal, Some(Modal::UnsavedQuit)) {
             self.discard_palette();
+            self.context_menu = None;
             self.modal = Some(Modal::UnsavedQuit);
             self.prompt_input = None;
             self.last_error = None;
@@ -1498,6 +2173,7 @@ impl AppShell {
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tabs::next_tab(&self.tabs, self.active_tab);
+        self.context_menu = None;
         self.sync_tree_selection(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
@@ -1506,6 +2182,7 @@ impl AppShell {
 
     fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tabs::prev_tab(&self.tabs, self.active_tab);
+        self.context_menu = None;
         self.sync_tree_selection(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
@@ -1576,6 +2253,15 @@ impl AppShell {
                 cx.notify();
             }
         }
+    }
+
+    fn on_close_context_menu(
+        &mut self,
+        _: &CloseContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_context_menu(window, cx);
     }
 
     fn on_open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -1656,7 +2342,267 @@ impl AppShell {
         self.start_delete_confirm(window, cx);
     }
 
-    fn render_search_sidebar(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+    fn begin_drag(
+        &mut self,
+        kind: PaneDragKind,
+        start_x: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_width = window.viewport_size().width.as_f32();
+        let (start_value, available_width) = match kind {
+            PaneDragKind::Sidebar => (
+                effective_sidebar_width(self.sidebar_width, viewport_width),
+                max_sidebar_width(viewport_width),
+            ),
+            PaneDragKind::Preview => (
+                clamp_preview_ratio(self.preview_ratio),
+                preview_split_width(viewport_width, self.sidebar_visible, self.sidebar_width),
+            ),
+        };
+        self.drag = Some(PaneDrag {
+            kind,
+            start_x,
+            start_value,
+            available_width,
+        });
+        cx.notify();
+    }
+
+    fn update_drag(&mut self, position_x: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let delta_x = (position_x - drag.start_x).as_f32();
+        match drag.kind {
+            PaneDragKind::Sidebar => {
+                self.sidebar_width =
+                    apply_sidebar_drag(drag.start_value, delta_x, drag.available_width);
+            }
+            PaneDragKind::Preview => {
+                self.preview_ratio =
+                    apply_preview_drag(drag.start_value, delta_x, drag.available_width);
+            }
+        }
+        cx.notify();
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        let changed = match drag.kind {
+            PaneDragKind::Sidebar => (self.sidebar_width - drag.start_value).abs() > 0.01,
+            PaneDragKind::Preview => (self.preview_ratio - drag.start_value).abs() > 0.0001,
+        };
+        if changed {
+            self.config.sidebar_width = self.sidebar_width;
+            self.config.preview_ratio = self.preview_ratio;
+            if let Err(err) = self.config.save() {
+                self.last_error = Some(format!("Could not save config: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_divider(
+        id: &'static str,
+        kind: PaneDragKind,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let entity = cx.entity();
+        div()
+            .id(id)
+            .w(px(DIVIDER_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .bg(theme.border)
+            .hover(move |style| style.bg(theme.accent))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let entity_down = entity.clone();
+                        window.on_mouse_event(
+                            move |ev: &MouseDownEvent, phase, event_window, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || ev.button != MouseButton::Left
+                                    || !bounds.contains(&ev.position)
+                                {
+                                    return;
+                                }
+                                entity_down.update(cx, |this, cx| {
+                                    this.begin_drag(kind, ev.position.x, event_window, cx);
+                                });
+                            },
+                        );
+                        let entity_move = entity.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            if entity_move.read(cx).drag.is_none() {
+                                return;
+                            }
+                            if !ev.dragging() {
+                                entity_move.update(cx, |this, cx| this.end_drag(cx));
+                                return;
+                            }
+                            entity_move.update(cx, |this, cx| {
+                                this.update_drag(ev.position.x, cx);
+                            });
+                        });
+                        let entity_up = entity.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                                return;
+                            }
+                            if entity_up.read(cx).drag.is_none() {
+                                return;
+                            }
+                            entity_up.update(cx, |this, cx| this.end_drag(cx));
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn apply_format_action(
+        &mut self,
+        action: FormatAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if tab.kind != FileKind::Markdown {
+            return;
+        }
+        let Some(editor) = self.editors.get(&tab.path).cloned() else {
+            return;
+        };
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.update(cx, |editor, cx| editor.apply_format(action, window, cx));
+        cx.notify();
+    }
+
+    fn render_format_toolbar(theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id("format-toolbar")
+            .h(px(32.0))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(theme.sidebar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_x_scroll()
+            .child(format_button(
+                "fmt-bold",
+                "B",
+                FormatAction::Bold,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-italic",
+                "I",
+                FormatAction::Italic,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-strike",
+                "S",
+                FormatAction::Strikethrough,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-inline-code",
+                "`code`",
+                FormatAction::InlineCode,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-h1",
+                "H1",
+                FormatAction::Heading1,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-h2",
+                "H2",
+                FormatAction::Heading2,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-h3",
+                "H3",
+                FormatAction::Heading3,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-bullet",
+                "•",
+                FormatAction::BulletList,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-numbered",
+                "1.",
+                FormatAction::NumberedList,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-task",
+                "☑",
+                FormatAction::TaskList,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-quote",
+                "❝",
+                FormatAction::Quote,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-code-block",
+                "```",
+                FormatAction::CodeBlock,
+                theme,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-link",
+                "Link",
+                FormatAction::Link,
+                theme,
+                cx,
+            ))
+    }
+
+    fn render_search_sidebar(&self, theme: Theme, width: f32, cx: &mut Context<Self>) -> Div {
         let query = self.search_query.trim().to_string();
         let summary = search_summary(&query, self.search_searching, self.search_results.len());
         let rows = self.search_results.iter().enumerate().map(|(index, hit)| {
@@ -1706,7 +2652,7 @@ impl AppShell {
                 }))
         });
         div()
-            .w(px(320.0))
+            .w(px(width))
             .h_full()
             .flex()
             .flex_col()
@@ -1855,6 +2801,110 @@ impl AppShell {
         )
     }
 
+    fn render_context_menu(
+        &self,
+        theme: Theme,
+        viewport_width: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let menu = self.context_menu.clone()?;
+        let position = context_menu::clamped_menu_position(
+            menu.position,
+            menu.items.len(),
+            viewport_width,
+            viewport_height,
+        );
+        let target = menu.target.clone();
+        let items = menu.items.iter().enumerate().map(|(index, item)| {
+            let enabled = item.enabled;
+            let action = item.action.clone();
+            let target = target.clone();
+            let text_color = if item.danger {
+                theme.danger
+            } else if enabled {
+                theme.text
+            } else {
+                theme.muted_text
+            };
+            let hover_bg = theme.hover_bg;
+            let mut row = div()
+                .id(SharedString::from(format!("context-item-{index}")))
+                .w_full()
+                .h(px(context_menu::CONTEXT_MENU_ITEM_HEIGHT))
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .text_sm()
+                .text_color(text_color)
+                .child(item.label.clone());
+            if item.separator_before {
+                row = row.border_t_1().border_color(theme.border).mt_1();
+            }
+            if enabled {
+                row = row
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.context_menu = None;
+                        this.execute_context_action(action.clone(), target.clone(), window, cx);
+                        cx.notify();
+                    }));
+            }
+            row
+        });
+
+        let card = div()
+            .id("context-menu")
+            .key_context("ContextMenu")
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(context_menu::CONTEXT_MENU_WIDTH))
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar_bg)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, |_: &MouseDownEvent, _, _| {})
+            .children(items);
+
+        Some(
+            div()
+                .id("context-menu-overlay")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .child(
+                    div()
+                        .id("context-menu-backdrop")
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.dismiss_context_menu(window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.dismiss_context_menu(window, cx);
+                            }),
+                        ),
+                )
+                .child(card),
+        )
+    }
+
     fn render_modal(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let modal = self.modal.as_ref()?;
         let (title, message) = match modal {
@@ -1878,10 +2928,16 @@ impl AppShell {
                 "Rename".to_string(),
                 format!("Rename \"{}\".", path.display()),
             ),
-            Modal::DeleteConfirm { path } => (
-                "Delete".to_string(),
-                format!("Delete \"{}\"? This cannot be undone.", path.display()),
-            ),
+            Modal::DeleteConfirm { paths } => {
+                let message = match paths.as_slice() {
+                    [path] => format!("Delete \"{}\"? This cannot be undone.", path.display()),
+                    _ => format!(
+                        "Delete {} selected items? This cannot be undone.",
+                        paths.len()
+                    ),
+                };
+                ("Delete".to_string(), message)
+            }
             Modal::UnsavedCloseTab { path } => (
                 "Unsaved Changes".to_string(),
                 format!(
@@ -1889,6 +2945,19 @@ impl AppShell {
                     display_name(path)
                 ),
             ),
+            Modal::UnsavedBulkClose { paths } => {
+                let dirty = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| paths.contains(&tab.path) && tab.dirty)
+                    .count();
+                let message = if dirty == 1 {
+                    "1 tab has unsaved changes. Save all before closing?".to_string()
+                } else {
+                    format!("{dirty} tabs have unsaved changes. Save all before closing?")
+                };
+                ("Unsaved Changes".to_string(), message)
+            }
             Modal::UnsavedQuit => (
                 "Unsaved Changes".to_string(),
                 "You have unsaved changes. Save all changes before quitting?".to_string(),
@@ -2035,6 +3104,35 @@ impl AppShell {
                     theme.accent_text,
                     cx.listener(Self::on_modal_save_quit),
                 )),
+            Modal::UnsavedBulkClose { .. } => div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(dialog_button(
+                    "modal-cancel",
+                    "Cancel",
+                    secondary_bg,
+                    secondary_hover,
+                    secondary_text,
+                    cx.listener(Self::on_modal_cancel),
+                ))
+                .child(dialog_button(
+                    "modal-discard",
+                    "Discard All",
+                    secondary_bg,
+                    secondary_hover,
+                    secondary_text,
+                    cx.listener(Self::on_modal_discard_bulk),
+                ))
+                .child(dialog_button(
+                    "modal-save",
+                    "Save All",
+                    theme.accent,
+                    theme.accent_hover,
+                    theme.accent_text,
+                    cx.listener(Self::on_modal_save_bulk),
+                )),
         };
         card = card.child(buttons);
 
@@ -2079,6 +3177,19 @@ impl AppShell {
         self.discard_and_close_tab(window, cx);
     }
 
+    fn on_modal_save_bulk(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_and_close_bulk(window, cx);
+    }
+
+    fn on_modal_discard_bulk(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.discard_and_close_bulk(window, cx);
+    }
+
     fn on_modal_save_quit(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.save_all_and_close(window, cx);
     }
@@ -2091,6 +3202,39 @@ impl AppShell {
     ) {
         self.discard_all_and_close(window, cx);
     }
+}
+
+fn context_new_target_dir(selection: &[PathBuf], primary: &Path, is_dir: bool) -> PathBuf {
+    if selection.len() == 1 && is_dir {
+        primary.to_path_buf()
+    } else {
+        primary
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf)
+    }
+}
+
+fn format_button(
+    id: &'static str,
+    label: &'static str,
+    action: FormatAction,
+    theme: Theme,
+    cx: &mut Context<AppShell>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(theme.text)
+        .hover(move |style| style.bg(theme.hover_bg))
+        .child(label)
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.apply_format_action(action, window, cx);
+        }))
 }
 
 fn open_error_message(path: &Path, err: &CoreError) -> String {
@@ -2177,8 +3321,11 @@ fn dialog_button(
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let viewport_width = window.viewport_size().width.as_f32();
+        let viewport_height = window.viewport_size().height.as_f32();
+        let sidebar_width = effective_sidebar_width(self.sidebar_width, viewport_width);
         let workspace_root = self
             .workspace
             .as_ref()
@@ -2213,7 +3360,7 @@ impl Render for AppShell {
         };
 
         let activity_bar = div()
-            .w(px(44.0))
+            .w(px(ACTIVITY_BAR_WIDTH))
             .h_full()
             .flex()
             .flex_col()
@@ -2274,7 +3421,7 @@ impl Render for AppShell {
 
         let sidebar = if let (Some(root), true) = (&workspace_root, self.sidebar_visible) {
             match self.sidebar_view {
-                SidebarView::Search => Some(self.render_search_sidebar(theme, cx)),
+                SidebarView::Search => Some(self.render_search_sidebar(theme, sidebar_width, cx)),
                 SidebarView::Files => {
                     let folder_name = root.file_name().map_or_else(
                         || root.display().to_string(),
@@ -2282,7 +3429,7 @@ impl Render for AppShell {
                     );
                     Some(
                         div()
-                            .w(px(260.0))
+                            .w(px(sidebar_width))
                             .h_full()
                             .flex()
                             .flex_col()
@@ -2369,8 +3516,11 @@ impl Render for AppShell {
                 let title = tab_title(tab);
                 let tab_id = SharedString::from(format!("tab-{index}-{title}"));
                 let close_id = SharedString::from(format!("tab-close-{index}"));
+                let tab_row_id = SharedString::from(format!("tab-row-{index}"));
+                let right_click_path = tab.path.clone();
 
                 div()
+                    .id(tab_row_id)
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2379,6 +3529,16 @@ impl Render for AppShell {
                     .bg(tab_bg)
                     .border_r_1()
                     .border_color(theme.border)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.open_tab_context_menu(
+                                right_click_path.clone(),
+                                event.position,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .id(tab_id)
@@ -2442,22 +3602,40 @@ impl Render for AppShell {
                     )
                 } else if let Some(editor) = self.editors.get(&tab.path) {
                     let editor = editor.clone();
+                    let format_toolbar = if tab.kind == FileKind::Markdown {
+                        Some(Self::render_format_toolbar(theme, cx))
+                    } else {
+                        None
+                    };
                     if tab.kind == FileKind::Markdown && self.preview_visible {
+                        let ratio = clamp_preview_ratio(self.preview_ratio);
                         content_base
                             .flex()
                             .flex_row()
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex_basis(px(0.0))
+                                    .flex_grow(ratio)
+                                    .flex_shrink(0.0)
                                     .min_w(px(0.0))
                                     .min_h(px(0.0))
                                     .h_full()
-                                    .child(editor),
+                                    .flex()
+                                    .flex_col()
+                                    .children(format_toolbar)
+                                    .child(div().flex_1().min_h(px(0.0)).w_full().child(editor)),
                             )
-                            .child(div().w(px(1.0)).h_full().bg(theme.border))
+                            .child(Self::render_divider(
+                                "preview-divider",
+                                PaneDragKind::Preview,
+                                theme,
+                                cx,
+                            ))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex_basis(px(0.0))
+                                    .flex_grow(1.0 - ratio)
+                                    .flex_shrink(0.0)
                                     .min_w(px(0.0))
                                     .min_h(px(0.0))
                                     .h_full()
@@ -2467,6 +3645,7 @@ impl Render for AppShell {
                         content_base
                             .flex()
                             .flex_col()
+                            .children(format_toolbar)
                             .child(div().flex_1().min_h(px(0.0)).w_full().child(editor))
                     }
                 } else {
@@ -2569,6 +3748,17 @@ impl Render for AppShell {
                 .child(welcome)
         };
 
+        let sidebar_divider = if workspace_root.is_some() && self.sidebar_visible {
+            Some(Self::render_divider(
+                "sidebar-divider",
+                PaneDragKind::Sidebar,
+                theme,
+                cx,
+            ))
+        } else {
+            None
+        };
+
         let body = div()
             .flex_1()
             .min_h(px(0.0))
@@ -2577,6 +3767,7 @@ impl Render for AppShell {
             .flex_row()
             .child(activity_bar)
             .children(sidebar)
+            .children(sidebar_divider)
             .child(main_column);
 
         let root_label = workspace_root.as_ref().map_or_else(
@@ -2665,6 +3856,11 @@ impl Render for AppShell {
         } else {
             None
         };
+        let context_menu_overlay = if overlay.is_none() {
+            self.render_context_menu(theme, viewport_width, viewport_height, cx)
+        } else {
+            None
+        };
 
         div()
             .id("app-shell")
@@ -2685,6 +3881,7 @@ impl Render for AppShell {
             .on_action(cx.listener(Self::on_palette_down))
             .on_action(cx.listener(Self::on_prompt_submit))
             .on_action(cx.listener(Self::on_prompt_cancel))
+            .on_action(cx.listener(Self::on_close_context_menu))
             .relative()
             .size_full()
             .flex()
@@ -2695,6 +3892,7 @@ impl Render for AppShell {
             .child(body)
             .child(status_bar)
             .children(overlay)
+            .children(context_menu_overlay)
     }
 }
 
@@ -2723,6 +3921,57 @@ mod tests {
         assert!(!save_target_exists(&root, path));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidebar_drag_applies_delta_and_clamps_to_bounds() {
+        assert_eq!(apply_sidebar_drag(240.0, 50.0, 600.0), 290.0);
+        assert_eq!(apply_sidebar_drag(240.0, -500.0, 600.0), 140.0);
+        assert_eq!(apply_sidebar_drag(240.0, 1000.0, 400.0), 400.0);
+        assert_eq!(apply_sidebar_drag(240.0, 1000.0, 9999.0), 600.0);
+        assert_eq!(apply_sidebar_drag(f32::NAN, 10.0, 600.0), 250.0);
+    }
+
+    #[test]
+    fn preview_drag_applies_ratio_delta_and_clamps() {
+        assert_eq!(apply_preview_drag(0.5, 0.0, 800.0), 0.5);
+        assert!((apply_preview_drag(0.5, 80.0, 800.0) - 0.6).abs() < 1e-6);
+        assert_eq!(apply_preview_drag(0.5, -1000.0, 800.0), 0.15);
+        assert_eq!(apply_preview_drag(0.5, 1000.0, 800.0), 0.85);
+        assert_eq!(apply_preview_drag(0.5, 100.0, 0.0), 0.5);
+    }
+
+    #[test]
+    fn sidebar_and_split_width_clamps_keep_main_area_usable() {
+        assert_eq!(max_sidebar_width(1100.0), 600.0);
+        assert_eq!(max_sidebar_width(700.0), 331.0);
+        assert_eq!(max_sidebar_width(300.0), 140.0);
+        assert_eq!(effective_sidebar_width(500.0, 700.0), 331.0);
+        assert_eq!(effective_sidebar_width(50.0, 1100.0), 140.0);
+        assert_eq!(preview_split_width(1100.0, false, 240.0), 1051.0);
+        assert_eq!(preview_split_width(1100.0, true, 240.0), 806.0);
+    }
+
+    #[test]
+    fn context_new_target_dir_uses_dir_or_parent() {
+        let paths = vec![PathBuf::from("docs")];
+        assert_eq!(
+            context_new_target_dir(&paths, Path::new("docs"), true),
+            PathBuf::from("docs")
+        );
+        assert_eq!(
+            context_new_target_dir(&paths, Path::new("docs/a.md"), false),
+            PathBuf::from("docs")
+        );
+        let multi = vec![PathBuf::from("docs/a.md"), PathBuf::from("b.md")];
+        assert_eq!(
+            context_new_target_dir(&multi, Path::new("docs/a.md"), false),
+            PathBuf::from("docs")
+        );
+        assert_eq!(
+            context_new_target_dir(&multi, Path::new("root.txt"), false),
+            PathBuf::new()
+        );
     }
 
     #[test]

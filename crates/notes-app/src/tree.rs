@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, div, px,
+    ClickEvent, Context, DispatchPhase, EventEmitter, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Styled, Window, canvas, div,
+    point, px,
 };
 use notes_core::Workspace;
 
@@ -14,15 +15,55 @@ use crate::tabs::FileKind;
 use crate::theme::Theme;
 
 /// Events emitted by the file tree for the app shell to handle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileTreeEvent {
     /// A file row was clicked; the shell should open a tab for `path`.
     OpenFile(PathBuf),
     /// A folder row was clicked; the shell should toggle its expanded state.
     ToggleDir(PathBuf),
+    /// A row was right-clicked; the shell should open the tree context menu.
+    ContextMenu {
+        position: Point<Pixels>,
+        selection: Vec<PathBuf>,
+        primary: PathBuf,
+        is_dir: bool,
+    },
     /// Loading a directory failed.
     Error(String),
 }
+
+/// Toggles one path in a multi-selection set, returning whether it is now selected.
+pub fn toggle_selection_path(selected: &mut HashSet<PathBuf>, path: &Path) -> bool {
+    if selected.remove(path) {
+        false
+    } else {
+        selected.insert(path.to_path_buf());
+        true
+    }
+}
+
+/// Selects the inclusive visible-row range between `anchor` and `target`.
+pub fn selection_range(paths: &[PathBuf], anchor: &Path, target: &Path) -> HashSet<PathBuf> {
+    let Some(anchor_index) = paths.iter().position(|path| path == anchor) else {
+        return HashSet::from([target.to_path_buf()]);
+    };
+    let Some(target_index) = paths.iter().position(|path| path == target) else {
+        return HashSet::from([target.to_path_buf()]);
+    };
+    let start = anchor_index.min(target_index);
+    let end = anchor_index.max(target_index);
+    paths[start..=end].iter().cloned().collect()
+}
+
+fn selection_for_context_click(selected: &HashSet<PathBuf>, path: &Path) -> HashSet<PathBuf> {
+    if selected.contains(path) {
+        selected.clone()
+    } else {
+        HashSet::from([path.to_path_buf()])
+    }
+}
+
+const TREE_ROW_HEIGHT: f32 = 24.0;
 
 /// One visible row in the flattened tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +85,10 @@ pub struct FileTree {
     root: Option<PathBuf>,
     nodes: Vec<TreeNode>,
     expanded: HashSet<PathBuf>,
-    selected: Option<PathBuf>,
+    selected: HashSet<PathBuf>,
+    primary: Option<PathBuf>,
+    selection_anchor: Option<PathBuf>,
+    scroll_handle: ScrollHandle,
     theme: Theme,
 }
 
@@ -56,7 +100,10 @@ impl FileTree {
             root: None,
             nodes: Vec::new(),
             expanded: HashSet::new(),
-            selected: None,
+            selected: HashSet::new(),
+            primary: None,
+            selection_anchor: None,
+            scroll_handle: ScrollHandle::new(),
             theme,
         }
     }
@@ -67,17 +114,32 @@ impl FileTree {
     }
 
     pub fn set_selected(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.selected = path;
+        self.selected.clear();
+        if let Some(path) = &path {
+            self.selected.insert(path.clone());
+        }
+        self.primary = path.clone();
+        self.selection_anchor = path;
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub fn selected_path(&self) -> Option<&Path> {
-        self.selected.as_deref()
+        self.primary.as_deref()
     }
 
     pub fn selected_node(&self) -> Option<&TreeNode> {
-        let path = self.selected.as_deref()?;
+        let path = self.primary.as_deref()?;
         self.nodes.iter().find(|node| node.path == path)
+    }
+
+    /// All selected paths in visible row order.
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.nodes
+            .iter()
+            .filter(|node| self.selected.contains(&node.path))
+            .map(|node| node.path.clone())
+            .collect()
     }
 
     fn append_children(
@@ -130,7 +192,10 @@ impl FileTree {
         self.root = Some(workspace.root().to_path_buf());
         self.nodes.clear();
         self.expanded.clear();
-        self.selected = None;
+        self.selected.clear();
+        self.primary = None;
+        self.selection_anchor = None;
+        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
 
         let previously_expanded = HashSet::new();
         if let Err(err) = Self::append_children(
@@ -153,6 +218,8 @@ impl FileTree {
     pub fn refresh(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
         let previously_expanded = self.expanded.clone();
         let previous_selected = self.selected.clone();
+        let previous_primary = self.primary.clone();
+        let previous_anchor = self.selection_anchor.clone();
         self.root = Some(workspace.root().to_path_buf());
         self.nodes.clear();
         self.expanded.clear();
@@ -169,8 +236,20 @@ impl FileTree {
                 "Could not refresh folder: {err}"
             )));
         }
-        self.selected =
-            previous_selected.filter(|path| self.nodes.iter().any(|node| &node.path == path));
+        let visible: HashSet<PathBuf> = self.nodes.iter().map(|node| node.path.clone()).collect();
+        self.selected = previous_selected
+            .into_iter()
+            .filter(|path| visible.contains(path))
+            .collect();
+        self.primary = previous_primary.filter(|path| self.selected.contains(path));
+        if self.primary.is_none() && !self.selected.is_empty() {
+            self.primary = self
+                .nodes
+                .iter()
+                .find(|node| self.selected.contains(&node.path))
+                .map(|node| node.path.clone());
+        }
+        self.selection_anchor = previous_anchor.filter(|path| visible.contains(path));
         cx.notify();
     }
 
@@ -197,8 +276,24 @@ impl FileTree {
                 .iter()
                 .map(|node| node.path.clone())
                 .collect();
-            for removed in removed_paths {
-                self.expanded.remove(&removed);
+            for removed in &removed_paths {
+                self.expanded.remove(removed);
+                self.selected.remove(removed);
+            }
+            if self
+                .primary
+                .as_ref()
+                .is_some_and(|primary| removed_paths.contains(primary))
+            {
+                self.selected.insert(path.to_path_buf());
+                self.primary = Some(path.to_path_buf());
+                self.selection_anchor = Some(path.to_path_buf());
+            } else if self
+                .selection_anchor
+                .as_ref()
+                .is_some_and(|anchor| removed_paths.contains(anchor))
+            {
+                self.selection_anchor = self.primary.clone();
             }
             self.nodes.drain(index + 1..end);
             cx.notify();
@@ -233,14 +328,83 @@ impl FileTree {
         }
     }
 
-    fn on_row_click(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
-        self.selected = Some(path.clone());
+    fn on_row_click(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            let visible: Vec<PathBuf> = self.nodes.iter().map(|node| node.path.clone()).collect();
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .or_else(|| self.primary.clone())
+                .unwrap_or_else(|| path.clone());
+            self.selection_anchor = Some(anchor.clone());
+            self.selected = selection_range(&visible, &anchor, &path);
+            if self.selected.is_empty() {
+                self.selected.insert(path.clone());
+            }
+            self.primary = Some(path);
+            cx.notify();
+            return;
+        }
+        if ctrl {
+            let now_selected = toggle_selection_path(&mut self.selected, &path);
+            if now_selected {
+                self.primary = Some(path.clone());
+                self.selection_anchor = Some(path);
+            } else {
+                if self.primary.as_deref() == Some(path.as_path()) {
+                    self.primary = self
+                        .nodes
+                        .iter()
+                        .find(|node| self.selected.contains(&node.path))
+                        .map(|node| node.path.clone());
+                }
+                if self.selection_anchor.as_deref() == Some(path.as_path()) {
+                    self.selection_anchor = self.primary.clone();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.selected.clear();
+        self.selected.insert(path.clone());
+        self.primary = Some(path.clone());
+        self.selection_anchor = Some(path.clone());
         cx.notify();
         if is_dir {
             cx.emit(FileTreeEvent::ToggleDir(path));
         } else {
             cx.emit(FileTreeEvent::OpenFile(path));
         }
+    }
+
+    fn on_row_right_click(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = selection_for_context_click(&self.selected, &path);
+        self.selected.insert(path.clone());
+        self.primary = Some(path.clone());
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(path.clone());
+        }
+        let selection = self.selected_paths();
+        cx.notify();
+        cx.emit(FileTreeEvent::ContextMenu {
+            position,
+            selection,
+            primary: path,
+            is_dir,
+        });
     }
 }
 
@@ -257,15 +421,19 @@ impl Render for FileTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let selected = self.selected.clone();
+        let primary = self.primary.clone();
         let empty = self.root.is_some() && self.nodes.is_empty();
 
         let rows = self.nodes.iter().enumerate().map(|(index, node)| {
             let path = node.path.clone();
             let click_path = path.clone();
             let is_dir = node.is_dir;
-            let is_selected = selected.as_deref() == Some(path.as_path());
-            let row_bg = if is_selected {
+            let is_selected = selected.contains(&path);
+            let is_primary = primary.as_deref() == Some(path.as_path());
+            let row_bg = if is_selected && is_primary {
                 theme.selection
+            } else if is_selected {
+                theme.selection.opacity(0.65)
             } else {
                 theme.sidebar_bg
             };
@@ -281,7 +449,7 @@ impl Render for FileTree {
             div()
                 .id(row_id)
                 .w_full()
-                .h(px(24.0))
+                .h(px(TREE_ROW_HEIGHT))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -293,8 +461,10 @@ impl Render for FileTree {
                 .text_color(theme.text)
                 .bg(row_bg)
                 .hover(move |style| {
-                    style.bg(if is_selected {
+                    style.bg(if is_selected && is_primary {
                         theme.selection
+                    } else if is_selected {
+                        theme.selection.opacity(0.65)
                     } else {
                         theme.hover_bg
                     })
@@ -316,28 +486,78 @@ impl Render for FileTree {
                         .child(icon),
                 )
                 .child(div().flex_1().truncate().child(node.name.clone()))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.on_row_click(click_path.clone(), is_dir, cx);
+                .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                    let modifiers = event.modifiers();
+                    let ctrl = modifiers.control || modifiers.platform;
+                    this.on_row_click(click_path.clone(), is_dir, ctrl, modifiers.shift, cx);
                 }))
         });
 
+        let entity = cx.entity();
+        let nodes_for_right_click = self.nodes.clone();
+        let scroll_handle = self.scroll_handle.clone();
         div()
             .id("file-tree")
+            .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
             .bg(theme.sidebar_bg)
-            .when(empty, |element| {
-                element.child(
-                    div()
-                        .p_3()
-                        .text_sm()
-                        .text_color(theme.muted_text)
-                        .child("Folder is empty"),
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _cx| {
+                        let entity = entity.clone();
+                        let nodes = nodes_for_right_click.clone();
+                        let scroll_handle = scroll_handle.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture
+                                || ev.button != MouseButton::Right
+                                || !bounds.contains(&ev.position)
+                            {
+                                return;
+                            }
+                            let offset_y = scroll_handle.offset().y.as_f32();
+                            let relative_y =
+                                ev.position.y.as_f32() - bounds.top().as_f32() - offset_y;
+                            if relative_y < 0.0 {
+                                return;
+                            }
+                            let index = (relative_y / TREE_ROW_HEIGHT).floor() as usize;
+                            let Some(node) = nodes.get(index) else {
+                                return;
+                            };
+                            let path = node.path.clone();
+                            let is_dir = node.is_dir;
+                            let position = ev.position;
+                            entity.update(cx, |this, cx| {
+                                this.on_row_right_click(path, is_dir, position, cx);
+                            });
+                        });
+                    },
                 )
-            })
-            .children(rows)
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id("file-tree-scroll")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .when(empty, |element| {
+                        element.child(
+                            div()
+                                .p_3()
+                                .text_sm()
+                                .text_color(theme.muted_text)
+                                .child("Folder is empty"),
+                        )
+                    })
+                    .children(rows),
+            )
     }
 }
 
@@ -351,5 +571,45 @@ mod tests {
         assert!(should_skip_entry("target"));
         assert!(!should_skip_entry(".github"));
         assert!(!should_skip_entry("notes.md"));
+    }
+
+    #[test]
+    fn toggle_selection_path_adds_and_removes() {
+        let mut selected = HashSet::new();
+        let path = Path::new("a.md");
+        assert!(toggle_selection_path(&mut selected, path));
+        assert!(selected.contains(path));
+        assert!(!toggle_selection_path(&mut selected, path));
+        assert!(!selected.contains(path));
+    }
+
+    #[test]
+    fn selection_range_selects_visible_rows_inclusive() {
+        let paths: Vec<PathBuf> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let forward = selection_range(&paths, Path::new("b"), Path::new("d"));
+        assert_eq!(
+            forward,
+            HashSet::from([PathBuf::from("b"), PathBuf::from("c"), PathBuf::from("d")])
+        );
+        let backward = selection_range(&paths, Path::new("d"), Path::new("b"));
+        assert_eq!(forward, backward);
+        let single = selection_range(&paths, Path::new("missing"), Path::new("c"));
+        assert_eq!(single, HashSet::from([PathBuf::from("c")]));
+    }
+
+    #[test]
+    fn context_click_keeps_selection_only_when_target_is_selected() {
+        let selected = HashSet::from([PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(
+            selection_for_context_click(&selected, Path::new("b")),
+            selected
+        );
+        assert_eq!(
+            selection_for_context_click(&selected, Path::new("c")),
+            HashSet::from([PathBuf::from("c")])
+        );
     }
 }

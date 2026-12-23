@@ -294,7 +294,6 @@ fn list_files_is_recursive_sorted_and_skips_ignored_dirs() {
         vec![
             PathBuf::from("a.txt"),
             PathBuf::from("b.txt"),
-            PathBuf::from("blob.bin"),
             PathBuf::from("dir").join("sub").join("note.md"),
         ]
     );
@@ -351,5 +350,144 @@ fn read_text_with_limit_honors_custom_limit_and_binary_check() {
     assert!(matches!(
         read_text_with_limit(&invalid, 100),
         Err(CoreError::BinaryFile(_))
+    ));
+}
+
+#[test]
+fn list_dir_and_list_files_only_include_readable_files() {
+    let ws = TempWorkspace::new("readable-filter");
+    ws.workspace.write(Path::new("note.md"), "# note").unwrap();
+    ws.workspace
+        .write(Path::new("page.html"), "<h1>page</h1>")
+        .unwrap();
+    ws.workspace.create_dir(Path::new("sub")).unwrap();
+    ws.workspace
+        .write(Path::new("sub/child.md"), "child")
+        .unwrap();
+    fs::write(ws.root.join("doc.pdf"), b"%PDF-1.4\n\0binary").unwrap();
+    fs::write(ws.root.join("archive.zip"), b"PK\x03\x04\0binary").unwrap();
+    fs::write(ws.root.join("prog.exe"), b"MZ\0binary").unwrap();
+    fs::write(
+        ws.root.join("data.bin"),
+        b"plain text in a binary extension",
+    )
+    .unwrap();
+    fs::write(
+        ws.root.join("image.png"),
+        b"\x89PNG\r\n\x1a\n\0\0\0\rbinary",
+    )
+    .unwrap();
+    fs::write(ws.root.join("fake.txt"), b"text\0binary").unwrap();
+    fs::write(ws.root.join("README"), b"extensionless text").unwrap();
+    fs::write(ws.root.join("empty"), b"").unwrap();
+
+    let entries = ws.workspace.list_dir(Path::new("")).unwrap();
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    for expected in ["sub", "note.md", "page.html", "doc.pdf", "README", "empty"] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    for hidden in [
+        "archive.zip",
+        "prog.exe",
+        "data.bin",
+        "image.png",
+        "fake.txt",
+    ] {
+        assert!(!names.contains(&hidden), "unexpected {hidden} in {names:?}");
+    }
+    let sub = entries.iter().find(|entry| entry.name == "sub").unwrap();
+    assert!(sub.is_dir);
+
+    let files = ws.workspace.list_files().unwrap();
+    assert_eq!(
+        files,
+        vec![
+            PathBuf::from("README"),
+            PathBuf::from("doc.pdf"),
+            PathBuf::from("empty"),
+            PathBuf::from("note.md"),
+            PathBuf::from("page.html"),
+            PathBuf::from("sub").join("child.md"),
+        ]
+    );
+}
+
+#[test]
+fn duplicate_file_and_collision_numbering() {
+    let ws = TempWorkspace::new("duplicate-file");
+    ws.workspace.write(Path::new("note.md"), "hello").unwrap();
+
+    let first = ws.workspace.duplicate(Path::new("note.md")).unwrap();
+    assert_eq!(first, PathBuf::from("note copy.md"));
+    assert_eq!(
+        ws.workspace.read(Path::new("note copy.md")).unwrap(),
+        "hello"
+    );
+
+    let second = ws.workspace.duplicate(Path::new("note.md")).unwrap();
+    assert_eq!(second, PathBuf::from("note copy 2.md"));
+    assert_eq!(
+        ws.workspace.read(Path::new("note copy 2.md")).unwrap(),
+        "hello"
+    );
+
+    ws.workspace.create_dir(Path::new("nested")).unwrap();
+    // Binary files can also be duplicated with fs::copy.
+    fs::write(ws.root.join("nested/data.bin"), [0u8, 1, 2, 255]).unwrap();
+    let copied = ws
+        .workspace
+        .duplicate(Path::new("nested/data.bin"))
+        .unwrap();
+    assert_eq!(copied, PathBuf::from("nested/data copy.bin"));
+    assert_eq!(
+        fs::read(ws.root.join("nested/data copy.bin")).unwrap(),
+        [0u8, 1, 2, 255]
+    );
+}
+
+#[test]
+fn duplicate_directory_is_recursive() {
+    let ws = TempWorkspace::new("duplicate-dir");
+    ws.workspace.create_dir(Path::new("docs/sub")).unwrap();
+    ws.workspace.write(Path::new("docs/a.md"), "A").unwrap();
+    ws.workspace
+        .write(Path::new("docs/sub/b.txt"), "B")
+        .unwrap();
+
+    let copy = ws.workspace.duplicate(Path::new("docs")).unwrap();
+    assert_eq!(copy, PathBuf::from("docs copy"));
+    assert_eq!(ws.workspace.read(Path::new("docs copy/a.md")).unwrap(), "A");
+    assert_eq!(
+        ws.workspace.read(Path::new("docs copy/sub/b.txt")).unwrap(),
+        "B"
+    );
+
+    let copy2 = ws.workspace.duplicate(Path::new("docs")).unwrap();
+    assert_eq!(copy2, PathBuf::from("docs copy 2"));
+    assert!(ws.root.join("docs copy 2/sub/b.txt").is_file());
+}
+
+#[test]
+fn duplicate_rejects_missing_root_and_outside_paths() {
+    let ws = TempWorkspace::new("duplicate-errors");
+    assert!(matches!(
+        ws.workspace.duplicate(Path::new("missing.md")),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        ws.workspace.duplicate(Path::new("")),
+        Err(CoreError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        ws.workspace.duplicate(Path::new(".")),
+        Err(CoreError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        ws.workspace.duplicate(Path::new("../outside.txt")),
+        Err(CoreError::OutsideWorkspace(_))
+    ));
+    assert!(matches!(
+        ws.workspace.duplicate(Path::new("/absolute.txt")),
+        Err(CoreError::OutsideWorkspace(_))
     ));
 }

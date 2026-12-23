@@ -1,7 +1,7 @@
 //! Persistent application configuration stored as a tiny JSON document.
 //!
 //! The format is intentionally limited to:
-//! `{"theme":"dark","last_folder":"/path/to/notes"}`
+//! `{"theme":"dark","last_folder":"/path/to/notes","sidebar_width":240,"preview_ratio":0.5}`
 //! so the app can avoid pulling in a serialization dependency.
 
 use std::env;
@@ -11,11 +11,40 @@ use std::path::{Path, PathBuf};
 
 use crate::theme::ThemeKind;
 
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 140.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 600.0;
+pub const DEFAULT_PREVIEW_RATIO: f32 = 0.5;
+pub const MIN_PREVIEW_RATIO: f32 = 0.15;
+pub const MAX_PREVIEW_RATIO: f32 = 0.85;
+
+/// Clamps a sidebar width to the supported range, falling back to the default
+/// for non-finite values.
+pub fn clamp_sidebar_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        DEFAULT_SIDEBAR_WIDTH
+    } else {
+        width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+    }
+}
+
+/// Clamps an editor/preview split ratio to the supported range, falling back to
+/// the default for non-finite values.
+pub fn clamp_preview_ratio(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        DEFAULT_PREVIEW_RATIO
+    } else {
+        ratio.clamp(MIN_PREVIEW_RATIO, MAX_PREVIEW_RATIO)
+    }
+}
+
 /// User preferences persisted between sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub theme: ThemeKind,
     pub last_folder: Option<PathBuf>,
+    pub sidebar_width: f32,
+    pub preview_ratio: f32,
 }
 
 impl Default for Config {
@@ -23,6 +52,8 @@ impl Default for Config {
         Self {
             theme: ThemeKind::Dark,
             last_folder: None,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            preview_ratio: DEFAULT_PREVIEW_RATIO,
         }
     }
 }
@@ -100,6 +131,11 @@ impl Config {
             output.push_str(&escape_json_string(folder.as_ref()));
             output.push('"');
         }
+        output.push_str(&format!(
+            ",\"sidebar_width\":{},\"preview_ratio\":{}",
+            clamp_sidebar_width(self.sidebar_width),
+            clamp_preview_ratio(self.preview_ratio)
+        ));
         output.push_str("}\n");
         output
     }
@@ -139,6 +175,14 @@ impl Config {
                     } else {
                         return None;
                     }
+                }
+                "sidebar_width" => {
+                    let value = reader.parse_number()?;
+                    config.sidebar_width = clamp_sidebar_width(value);
+                }
+                "preview_ratio" => {
+                    let value = reader.parse_number()?;
+                    config.preview_ratio = clamp_preview_ratio(value);
                 }
                 _ => reader.skip_value(0)?,
             }
@@ -284,6 +328,22 @@ impl<'a> JsonReader<'a> {
         Some(value)
     }
 
+    fn parse_number(&mut self) -> Option<f32> {
+        let start = self.pos;
+        if !matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(
+            self.peek(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        ) {
+            self.pos += 1;
+        }
+        let text = std::str::from_utf8(&self.input[start..self.pos]).ok()?;
+        let value = text.parse::<f32>().ok()?;
+        value.is_finite().then_some(value)
+    }
+
     fn skip_value(&mut self, depth: usize) -> Option<()> {
         if depth > 32 {
             return None;
@@ -370,15 +430,17 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trips_theme_and_folder() {
+    fn json_round_trips_theme_folder_and_layout() {
         let config = Config {
             theme: ThemeKind::Light,
             last_folder: Some(PathBuf::from("/tmp/my notes")),
+            sidebar_width: 321.5,
+            preview_ratio: 0.65,
         };
         let json = config.to_json();
         assert_eq!(
             json.trim(),
-            r#"{"theme":"light","last_folder":"/tmp/my notes"}"#
+            r#"{"theme":"light","last_folder":"/tmp/my notes","sidebar_width":321.5,"preview_ratio":0.65}"#
         );
         assert_eq!(Config::from_json(&json), Some(config));
     }
@@ -388,9 +450,13 @@ mod tests {
         let config = Config {
             theme: ThemeKind::Dark,
             last_folder: None,
+            ..Config::default()
         };
         let json = config.to_json();
-        assert_eq!(json.trim(), r#"{"theme":"dark"}"#);
+        assert_eq!(
+            json.trim(),
+            r#"{"theme":"dark","sidebar_width":240,"preview_ratio":0.5}"#
+        );
         assert_eq!(Config::from_json(&json), Some(config));
     }
 
@@ -400,6 +466,7 @@ mod tests {
         let config = Config {
             theme: ThemeKind::Dark,
             last_folder: Some(PathBuf::from(folder)),
+            ..Config::default()
         };
         let json = config.to_json();
         assert_eq!(Config::from_json(&json), Some(config));
@@ -408,6 +475,7 @@ mod tests {
             Some(Config {
                 theme: ThemeKind::Light,
                 last_folder: None,
+                ..Config::default()
             })
         );
         assert_eq!(
@@ -415,6 +483,7 @@ mod tests {
             Some(Config {
                 theme: ThemeKind::Dark,
                 last_folder: Some(PathBuf::from("/x")),
+                ..Config::default()
             })
         );
     }
@@ -430,6 +499,10 @@ mod tests {
             r#"{"theme":"blue"}"#,
             r#"{"theme":"light","last_folder":42}"#,
             r#"{"theme":"light","last_folder":"unterminated}"#,
+            r#"{"theme":"dark","sidebar_width":"wide"}"#,
+            r#"{"theme":"dark","preview_ratio":true}"#,
+            r#"{"theme":"dark","sidebar_width":12abc}"#,
+            r#"{"theme":"dark","preview_ratio":}"#,
         ] {
             assert_eq!(Config::from_json(bad), None, "input: {bad:?}");
             assert_eq!(
@@ -445,6 +518,8 @@ mod tests {
         let config = Config {
             theme: ThemeKind::Light,
             last_folder: Some(PathBuf::from("/home/user/notes")),
+            sidebar_width: 410.0,
+            preview_ratio: 0.7,
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);
@@ -458,9 +533,52 @@ mod tests {
     }
 
     #[test]
-    fn defaults_use_dark_theme() {
+    fn defaults_use_dark_theme_and_layout_defaults() {
         let config = Config::default();
         assert_eq!(config.theme, ThemeKind::Dark);
         assert_eq!(config.last_folder, None);
+        assert_eq!(config.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(config.preview_ratio, DEFAULT_PREVIEW_RATIO);
+    }
+
+    #[test]
+    fn layout_values_are_clamped_on_load_and_in_to_json() {
+        let low =
+            Config::from_json(r#"{"theme":"dark","sidebar_width":1,"preview_ratio":-2}"#).unwrap();
+        assert_eq!(low.sidebar_width, MIN_SIDEBAR_WIDTH);
+        assert_eq!(low.preview_ratio, MIN_PREVIEW_RATIO);
+
+        let high = Config::from_json(r#"{"theme":"dark","sidebar_width":9999,"preview_ratio":5}"#)
+            .unwrap();
+        assert_eq!(high.sidebar_width, MAX_SIDEBAR_WIDTH);
+        assert_eq!(high.preview_ratio, MAX_PREVIEW_RATIO);
+
+        let config = Config {
+            sidebar_width: 10_000.0,
+            preview_ratio: -10.0,
+            ..Config::default()
+        };
+        assert_eq!(
+            Config::from_json(&config.to_json()),
+            Some(Config {
+                sidebar_width: MAX_SIDEBAR_WIDTH,
+                preview_ratio: MIN_PREVIEW_RATIO,
+                ..Config::default()
+            })
+        );
+    }
+
+    #[test]
+    fn clamp_helpers_handle_bounds_and_non_finite() {
+        assert_eq!(clamp_sidebar_width(240.0), 240.0);
+        assert_eq!(clamp_sidebar_width(-1.0), MIN_SIDEBAR_WIDTH);
+        assert_eq!(clamp_sidebar_width(5000.0), MAX_SIDEBAR_WIDTH);
+        assert_eq!(clamp_sidebar_width(f32::NAN), DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(clamp_sidebar_width(f32::INFINITY), DEFAULT_SIDEBAR_WIDTH);
+
+        assert_eq!(clamp_preview_ratio(0.5), 0.5);
+        assert_eq!(clamp_preview_ratio(-1.0), MIN_PREVIEW_RATIO);
+        assert_eq!(clamp_preview_ratio(5.0), MAX_PREVIEW_RATIO);
+        assert_eq!(clamp_preview_ratio(f32::NAN), DEFAULT_PREVIEW_RATIO);
     }
 }

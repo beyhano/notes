@@ -4,7 +4,11 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 
 ## Features
 
-- Folder workspace with a lazy file tree and toolbar for new file, new folder, rename, and delete.
+- Folder workspace with a lazy file tree and toolbar for new file, new folder, rename, and delete. Only readable/supported files are listed — binary, archive, image, media, and executable files are hidden, while PDFs remain visible for preview.
+- Draggable dividers to resize the sidebar and the Markdown editor/preview split; pane sizes are persisted in the config file.
+- Markdown formatting toolbar and editor shortcuts for bold, italic, strikethrough, inline code, headings, lists, tasks, quotes, code blocks, and links; changes show immediately in the live preview.
+- File-tree multi-select (Ctrl/Cmd+click, Shift+click) and right-click context menus with Open, New File/Folder, Rename, Duplicate, Copy Path/Name/Paths, Refresh, Reveal in File Manager, and Delete.
+- Tab right-click menus for Close, Close Others, Close All, and Copy Path/Name; editor right-click menus for Cut, Copy, Paste, Select All, and Markdown formatting actions (with bulk unsaved-changes prompts when closing multiple dirty tabs).
 - Tabs with dirty indicators and unsaved-changes prompts on tab close and window close.
 - Multiline text editor with cursor/selection movement, clipboard support, undo/redo, and basic Markdown syntax highlighting.
 - Live Markdown preview split view with debounced parsing and local image support.
@@ -47,7 +51,9 @@ On macOS, use Cmd where Ctrl is shown; on Linux/Windows, use Ctrl.
 | Ctrl/Cmd+Shift+Tab | Previous tab |
 | Ctrl/Cmd+P | Open command palette |
 | Ctrl/Cmd+Shift+F | Focus search |
-| Ctrl/Cmd+B | Toggle sidebar |
+| Ctrl/Cmd+B | Bold in the Markdown editor; toggle sidebar outside the editor |
+| Ctrl/Cmd+I | Italic in the Markdown editor |
+| Ctrl/Cmd+K | Insert/select a Markdown link in the Markdown editor |
 | Ctrl/Cmd+E | Toggle preview pane |
 | Ctrl/Cmd+Shift+T | Toggle theme |
 

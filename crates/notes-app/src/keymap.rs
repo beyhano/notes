@@ -5,8 +5,9 @@ use std::rc::Rc;
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
 
 use crate::editor::{
-    Backspace, Copy, Cut, Delete, Down, End, Enter, Home, Left, Paste, Redo, Right, SelectAll,
-    SelectDown, SelectLeft, SelectRight, SelectUp, Tab, Undo, Up,
+    Backspace, Copy, Cut, Delete, Down, End, Enter, FormatBold, FormatItalic, FormatLink, Home,
+    Left, Paste, Redo, Right, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, Tab, Undo,
+    Up,
 };
 
 actions!(
@@ -27,6 +28,7 @@ actions!(
         FocusSearch,
         PaletteUp,
         PaletteDown,
+        CloseContextMenu,
     ]
 );
 
@@ -50,8 +52,9 @@ fn load_binding<A: Action>(
 pub fn bind_keys(cx: &mut App) {
     let mut bindings: Vec<KeyBinding> = Vec::new();
 
-    // Application-level actions stay global so they bubble from the editor and
-    // prompt input up to the AppShell root handlers.
+    // Application-level actions remain global so they bubble from the editor
+    // and prompt input up to the AppShell root handlers. ToggleSidebar is
+    // scoped to non-editor contexts so secondary-b can format bold in editors.
     bindings.extend(
         [
             load_binding("secondary-s", Save, None, cx),
@@ -59,7 +62,7 @@ pub fn bind_keys(cx: &mut App) {
             load_binding("secondary-w", CloseTab, None, cx),
             load_binding("secondary-tab", NextTab, None, cx),
             load_binding("secondary-shift-tab", PrevTab, None, cx),
-            load_binding("secondary-b", ToggleSidebar, None, cx),
+            load_binding("secondary-b", ToggleSidebar, Some("Notes && !Editor"), cx),
             load_binding("secondary-e", TogglePreview, None, cx),
             load_binding("secondary-shift-t", ToggleTheme, None, cx),
             load_binding("secondary-o", OpenFolder, None, cx),
@@ -68,6 +71,14 @@ pub fn bind_keys(cx: &mut App) {
         ]
         .into_iter()
         .flatten(),
+    );
+
+    // Escape closes an open context menu unless a focused prompt/input handles
+    // it first (scoped PromptInput bindings take precedence).
+    bindings.extend(
+        [load_binding("escape", CloseContextMenu, None, cx)]
+            .into_iter()
+            .flatten(),
     );
 
     // Command palette navigation, scoped to the palette key context.
@@ -103,6 +114,9 @@ pub fn bind_keys(cx: &mut App) {
             load_binding("secondary-x", Cut, Some("Editor"), cx),
             load_binding("secondary-z", Undo, Some("Editor"), cx),
             load_binding("secondary-shift-z", Redo, Some("Editor"), cx),
+            load_binding("secondary-b", FormatBold, Some("Editor"), cx),
+            load_binding("secondary-i", FormatItalic, Some("Editor"), cx),
+            load_binding("secondary-k", FormatLink, Some("Editor"), cx),
         ]
         .into_iter()
         .flatten(),
@@ -192,6 +206,62 @@ mod tests {
             gpui::KeyContext::parse("PromptInput").unwrap(),
         ];
         assert!(palette_predicate.depth_of(&palette_stack).is_some());
+    }
+
+    #[test]
+    fn formatting_shortcuts_win_in_editor_and_sidebar_wins_outside() {
+        let format_predicate = KeyBindingContextPredicate::parse("Editor").unwrap();
+        let sidebar_predicate = KeyBindingContextPredicate::parse("Notes && !Editor").unwrap();
+        let editor_stack = [
+            gpui::KeyContext::parse("Notes").unwrap(),
+            gpui::KeyContext::parse("Editor").unwrap(),
+        ];
+        assert!(format_predicate.depth_of(&editor_stack).is_some());
+        assert_eq!(sidebar_predicate.depth_of(&editor_stack), None);
+
+        let app_stack = [gpui::KeyContext::parse("Notes").unwrap()];
+        assert_eq!(format_predicate.depth_of(&app_stack), None);
+        assert!(sidebar_predicate.depth_of(&app_stack).is_some());
+
+        let palette_stack = [
+            gpui::KeyContext::parse("Notes").unwrap(),
+            gpui::KeyContext::parse("Palette").unwrap(),
+            gpui::KeyContext::parse("PromptInput").unwrap(),
+        ];
+        assert_eq!(format_predicate.depth_of(&palette_stack), None);
+        assert!(sidebar_predicate.depth_of(&palette_stack).is_some());
+
+        assert_eq!(FormatBold::name_for_type(), "editor::FormatBold");
+        assert_eq!(FormatItalic::name_for_type(), "editor::FormatItalic");
+        assert_eq!(FormatLink::name_for_type(), "editor::FormatLink");
+    }
+
+    #[test]
+    fn prompt_cancel_escape_is_scoped_above_global_close_context_menu() {
+        assert_eq!(CloseContextMenu::name_for_type(), "notes::CloseContextMenu");
+        assert_eq!(CancelPrompt::name_for_type(), "notes::CancelPrompt");
+
+        let prompt_cancel = KeyBindingContextPredicate::parse("PromptInput").unwrap();
+        let prompt_stack = [
+            gpui::KeyContext::parse("Notes").unwrap(),
+            gpui::KeyContext::parse("PromptInput").unwrap(),
+        ];
+        assert_eq!(prompt_cancel.depth_of(&prompt_stack), Some(2));
+        let app_stack = [gpui::KeyContext::parse("Notes").unwrap()];
+        assert_eq!(prompt_cancel.depth_of(&app_stack), None);
+
+        let keymap = gpui::Keymap::new(vec![
+            gpui::KeyBinding::new("escape", CloseContextMenu, None),
+            gpui::KeyBinding::new("escape", CancelPrompt, Some("PromptInput")),
+        ]);
+        let escape = gpui::Keystroke::parse("escape").unwrap();
+        let (prompt_bindings, _) =
+            keymap.bindings_for_input(std::slice::from_ref(&escape), &prompt_stack);
+        assert_eq!(prompt_bindings[0].action().name(), "notes::CancelPrompt");
+        let (app_bindings, _) =
+            keymap.bindings_for_input(std::slice::from_ref(&escape), &app_stack);
+        assert_eq!(app_bindings.len(), 1);
+        assert_eq!(app_bindings[0].action().name(), "notes::CloseContextMenu");
     }
 
     #[test]

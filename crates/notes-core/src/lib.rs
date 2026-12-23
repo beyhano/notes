@@ -20,5 +20,5 @@ pub use pdf::{
 };
 pub use workspace::{
     DirEntry, LocalFsBackend, MAX_TEXT_FILE_BYTES, READ_HARD_LIMIT_BYTES, SearchHit, Workspace,
-    WorkspaceBackend, normalize_relative, read_text_with_limit,
+    WorkspaceBackend, is_readable_file, normalize_relative, read_text_with_limit,
 };

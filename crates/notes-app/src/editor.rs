@@ -12,11 +12,15 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::format::{FormatAction, apply_format as apply_markdown_format};
 use crate::theme::Theme;
 
 actions!(
     editor,
     [
+        FormatBold,
+        FormatItalic,
+        FormatLink,
         Backspace,
         Delete,
         Left,
@@ -53,10 +57,11 @@ pub enum EditorSyntax {
     Plain,
 }
 
-/// Event emitted by an editor when its content or selection changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Event emitted by an editor for content/selection changes and context menus.
+#[derive(Clone, Debug, PartialEq)]
 pub enum EditorEvent {
     Changed,
+    ContextMenu(Point<Pixels>),
 }
 
 pub type Snapshot = (String, Range<usize>);
@@ -540,6 +545,98 @@ impl Editor {
         self.apply_selection(None, offset, None, window, cx);
     }
 
+    /// Applies a Markdown formatting action to the current selection.
+    ///
+    /// No-ops for read-only or non-Markdown editors. Content changes are
+    /// recorded on the undo stack and emit `EditorEvent::Changed`.
+    pub fn apply_format(
+        &mut self,
+        action: FormatAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only || self.syntax != EditorSyntax::Markdown {
+            return;
+        }
+        let range = clamp_range(&self.content, &self.selected_range);
+        let (new_content, new_selection) = apply_markdown_format(&self.content, range, action);
+        let changed = new_content != self.content;
+        if changed {
+            push_undo(
+                &mut self.undo_stack,
+                &self.content,
+                self.selected_range.clone(),
+            );
+            self.redo_stack.clear();
+            self.content = new_content;
+        }
+        let new_selection = clamp_range(&self.content, &new_selection);
+        self.selected_range = new_selection;
+        self.selection_reversed = false;
+        self.selection_anchor = None;
+        self.preferred_col = None;
+        self.marked_range = None;
+        if changed {
+            self.after_edit(window, cx);
+        } else {
+            self.after_selection_change(window, cx);
+        }
+    }
+
+    /// Cuts the current selection to the clipboard when editable.
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if !self.selected_range.is_empty() {
+            let range = clamp_range(&self.content, &self.selected_range);
+            if !range.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.content[range.clone()].to_string(),
+                ));
+                self.replace_range(range, "", true, window, cx);
+            }
+        }
+    }
+
+    /// Copies the current selection to the clipboard.
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            let range = clamp_range(&self.content, &self.selected_range);
+            if !range.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
+            }
+        }
+    }
+
+    /// Pastes clipboard text over the current selection when editable.
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_selection_with(&text, window, cx);
+        }
+    }
+
+    /// Selects the entire document.
+    pub fn select_all_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.content.len();
+        self.apply_selection(Some(0), len, None, window, cx);
+    }
+
+    fn format_bold(&mut self, _: &FormatBold, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(FormatAction::Bold, window, cx);
+    }
+
+    fn format_italic(&mut self, _: &FormatItalic, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(FormatAction::Italic, window, cx);
+    }
+
+    fn format_link(&mut self, _: &FormatLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_format(FormatAction::Link, window, cx);
+    }
+
     #[allow(dead_code)]
     pub fn set_content(
         &mut self,
@@ -818,8 +915,7 @@ impl Editor {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.content.len();
-        self.apply_selection(Some(0), len, None, window, cx);
+        self.select_all_text(window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -857,33 +953,15 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_selection_with(&text, window, cx);
-        }
+        self.paste_clipboard(window, cx);
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            let range = clamp_range(&self.content, &self.selected_range);
-            if !range.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
-            }
-        }
+        self.copy_selection(cx);
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
-        }
-        if !self.selected_range.is_empty() {
-            let range = clamp_range(&self.content, &self.selected_range);
-            if !range.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.content[range.clone()].to_string(),
-                ));
-                self.replace_range(range, "", true, window, cx);
-            }
-        }
+        self.cut_selection(window, cx);
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
@@ -949,6 +1027,15 @@ impl Editor {
             };
             self.apply_selection(anchor, offset, None, window, cx);
         }
+    }
+
+    fn on_mouse_down_right(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(EditorEvent::ContextMenu(event.position));
     }
 
     fn on_mouse_move(
@@ -1167,6 +1254,9 @@ impl Render for Editor {
             .key_context("Editor")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::format_bold))
+            .on_action(cx.listener(Self::format_italic))
+            .on_action(cx.listener(Self::format_link))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
@@ -1188,6 +1278,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
