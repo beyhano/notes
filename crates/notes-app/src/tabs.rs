@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{Language, TextKey, tr};
+
 /// The kind of file a tab displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -26,12 +28,12 @@ impl FileKind {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Markdown => "Markdown",
-            Self::Html => "HTML",
-            Self::Pdf => "PDF",
-            Self::Plain => "Plain text",
+            Self::Markdown => tr(language, TextKey::FileKindMarkdown),
+            Self::Html => tr(language, TextKey::FileKindHtml),
+            Self::Pdf => tr(language, TextKey::FileKindPdf),
+            Self::Plain => tr(language, TextKey::FileKindPlain),
         }
     }
 }
@@ -146,6 +148,9 @@ mod tests {
         assert_eq!(FileKind::from_path(Path::new("doc.pdf")), FileKind::Pdf);
         assert_eq!(FileKind::from_path(Path::new("main.rs")), FileKind::Plain);
         assert_eq!(FileKind::from_path(Path::new("README")), FileKind::Plain);
+        assert_eq!(FileKind::Plain.label(Language::English), "Plain text");
+        assert_eq!(FileKind::Plain.label(Language::Turkish), "Düz metin");
+        assert_eq!(FileKind::Plain.label(Language::German), "Nur Text");
     }
 
     #[test]

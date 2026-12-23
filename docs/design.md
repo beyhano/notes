@@ -47,6 +47,7 @@
 | D14 | Sidebar width and editor/preview split ratio are drag-resizable and persisted | Fixed widths | User reported split panes could not be resized; persisted layout keeps preference across sessions. |
 | D15 | Markdown formatting toolbar + shortcuts operate on selection (no WYSIWYG) | WYSIWYG editor; shortcuts only | User chose toolbar + shortcuts; WYSIWYG in GPUI would require rewriting the editor. Formatting stays plain markdown, preview shows the result. |
 | D16 | Custom right-click context menus for tree, tabs, and editor + tree multi-select | Toolbar-only actions | User requested right-click menus and more features; GPUI has no built-in context menu, so an overlay at pointer position is used. |
+| D17 | UI i18n with English/Turkish/German, default English, switchable via activity bar and palette | English-only; system-locale auto-detect | User requested tr/en/de support; deterministic default avoids env-dependent behavior, explicit switch persists in config. |
 
 ## Architecture
 
@@ -126,7 +127,8 @@ Case-insensitive substring search across text files in the workspace; results ar
 - **Command palette (Ctrl+P)**: file-name prefix/substring matching plus fixed commands (Open Folder, Toggle Theme, Toggle Sidebar).
 - **Search panel**: query box, results list, click opens file at line.
 - **Context menus (right-click)**: custom overlay at the pointer, closed by clicking outside or Escape. File tree: Open, New File/Folder, Rename, Duplicate, Copy Path/Name, Reveal in file manager, Refresh, Delete; multi-select via Ctrl/Cmd+click and Shift+click with bulk delete/duplicate. Tab bar: Close, Close Others, Close All, Copy Path. Editor: Cut/Copy/Paste/Select All and formatting actions.
-- **Theme**: light/dark palettes; settings persisted in `~/.config/notes/config.json` (theme, last-opened folder, sidebar width, editor/preview split ratio).
+- **Theme**: light/dark palettes; settings persisted in `~/.config/notes/config.json` (theme, last-opened folder, sidebar width, editor/preview split ratio, language).
+- **Languages**: UI available in English, Türkçe, and Deutsch; switch via the activity-bar language button (cycles) or command palette commands; persisted in config; default English.
 - **Resizable panes**: draggable vertical dividers resize the sidebar and the editor/preview split; sizes are clamped and persisted in config.
 - **Shortcuts**: Ctrl+S save, Ctrl+P palette, Ctrl+N new file, Ctrl+W close tab, Ctrl+Tab next tab, Ctrl+Shift+F search, Ctrl+B sidebar, Ctrl+E preview pane, Ctrl+Shift+T theme.
 - **Welcome screen**: when no folder is open, show an "Open Folder" button using GPUI's native `App::prompt_for_paths` (no extra dialog crate).

@@ -4,7 +4,7 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 
 ## Features
 
-- Folder workspace with a lazy file tree and toolbar for new file, new folder, rename, and delete. Only readable/supported files are listed — binary, archive, image, media, and executable files are hidden, while PDFs remain visible for preview.
+- Folder workspace with a lazy file tree; create, rename, duplicate, reveal, and delete files/folders from the right-click context menu (or Ctrl/Cmd+N for a new file). Only readable/supported files are listed — binary, archive, image, media, and executable files are hidden, while PDFs remain visible for preview.
 - Draggable dividers to resize the sidebar and the Markdown editor/preview split; pane sizes are persisted in the config file.
 - Markdown formatting toolbar and editor shortcuts for bold, italic, strikethrough, inline code, headings, lists, tasks, quotes, code blocks, and links; changes show immediately in the live preview.
 - File-tree multi-select (Ctrl/Cmd+click, Shift+click) and right-click context menus with Open, New File/Folder, Rename, Duplicate, Copy Path/Name/Paths, Refresh, Reveal in File Manager, and Delete.
@@ -17,6 +17,7 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 - Workspace search with line results, debounce, background execution, and stale-result cancellation.
 - Command palette with file matching, navigation commands, and keyboard support.
 - Light and dark themes, persisted preferences, and distraction-free status bar feedback.
+- English, Türkçe, and Deutsch UI languages: cycle the EN/TR/DE language button at the bottom of the activity bar, or choose a language directly from the command palette (`Language: English`, `Language: Türkçe`, `Language: Deutsch`). The selected language is persisted in the config file.
 - Large text files over 2 MB open read-only up to a 16 MB hard limit.
 - Atomic saves; saves to externally deleted or renamed files report an error instead of recreating them.
 
@@ -57,11 +58,11 @@ On macOS, use Cmd where Ctrl is shown; on Linux/Windows, use Ctrl.
 | Ctrl/Cmd+E | Toggle preview pane |
 | Ctrl/Cmd+Shift+T | Toggle theme |
 
-Tree rename and delete are available through the sidebar toolbar buttons; F2 and Delete are not bound to keys.
+Tree file operations (new file/folder, rename, duplicate, delete, copy path, reveal, refresh) are available from the right-click context menu; F2 and Delete are not bound to keys.
 
 ## Configuration
 
-Preferences (theme and last-opened folder) are stored as JSON in:
+Preferences (theme, language, last-opened folder, sidebar width, and preview split ratio) are stored as JSON in:
 
 - Linux/Unix-like systems: `$XDG_CONFIG_HOME/notes/config.json`, falling back to `$HOME/.config/notes/config.json`
 - Windows: `%APPDATA%/notes/config.json`

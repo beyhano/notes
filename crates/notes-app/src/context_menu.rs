@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui::{Pixels, Point, px};
 
 use crate::format::FormatAction;
+use crate::i18n::{Language, TextKey, tr, tr_args};
 
 pub const CONTEXT_MENU_WIDTH: f32 = 220.0;
 pub const CONTEXT_MENU_ITEM_HEIGHT: f32 = 28.0;
@@ -95,85 +96,121 @@ fn disabled(mut item: ContextMenuItem) -> ContextMenuItem {
 
 /// Builds the file-tree context menu for the current selection.
 pub fn tree_menu_items(
+    language: Language,
     selection: &[PathBuf],
     primary_is_dir: bool,
     single_is_file: bool,
 ) -> Vec<ContextMenuItem> {
     if selection.len() == 1 {
         let open_label = if single_is_file || !primary_is_dir {
-            "Open"
+            tr(language, TextKey::Open)
         } else {
-            "Toggle"
+            tr(language, TextKey::Toggle)
         };
         return vec![
             menu_item(open_label, ContextAction::Open),
-            separated(menu_item("New File", ContextAction::NewFile)),
-            menu_item("New Folder", ContextAction::NewFolder),
-            separated(menu_item("Rename", ContextAction::Rename)),
-            menu_item("Duplicate", ContextAction::Duplicate),
-            separated(menu_item("Copy Path", ContextAction::CopyPath)),
-            menu_item("Copy Name", ContextAction::CopyName),
-            separated(menu_item("Refresh", ContextAction::Refresh)),
-            menu_item("Reveal in File Manager", ContextAction::Reveal),
-            separated(danger(menu_item("Delete", ContextAction::Delete))),
+            separated(menu_item(
+                tr(language, TextKey::NewFile),
+                ContextAction::NewFile,
+            )),
+            menu_item(tr(language, TextKey::NewFolder), ContextAction::NewFolder),
+            separated(menu_item(
+                tr(language, TextKey::Rename),
+                ContextAction::Rename,
+            )),
+            menu_item(tr(language, TextKey::Duplicate), ContextAction::Duplicate),
+            separated(menu_item(
+                tr(language, TextKey::CopyPath),
+                ContextAction::CopyPath,
+            )),
+            menu_item(tr(language, TextKey::CopyName), ContextAction::CopyName),
+            separated(menu_item(
+                tr(language, TextKey::Refresh),
+                ContextAction::Refresh,
+            )),
+            menu_item(
+                tr(language, TextKey::RevealInFileManager),
+                ContextAction::Reveal,
+            ),
+            separated(danger(menu_item(
+                tr(language, TextKey::Delete),
+                ContextAction::Delete,
+            ))),
         ];
     }
 
+    let count = selection.len().to_string();
     vec![
-        menu_item("New File", ContextAction::NewFile),
-        menu_item("New Folder", ContextAction::NewFolder),
-        separated(menu_item("Duplicate", ContextAction::Duplicate)),
-        menu_item("Copy Paths", ContextAction::CopyPaths),
-        separated(menu_item("Refresh", ContextAction::Refresh)),
+        menu_item(tr(language, TextKey::NewFile), ContextAction::NewFile),
+        menu_item(tr(language, TextKey::NewFolder), ContextAction::NewFolder),
+        separated(menu_item(
+            tr(language, TextKey::Duplicate),
+            ContextAction::Duplicate,
+        )),
+        menu_item(tr(language, TextKey::CopyPaths), ContextAction::CopyPaths),
+        separated(menu_item(
+            tr(language, TextKey::Refresh),
+            ContextAction::Refresh,
+        )),
         separated(danger(menu_item(
-            format!("Delete {} items", selection.len()),
+            tr_args(language, TextKey::DeleteNItems, &[&count]),
             ContextAction::Delete,
         ))),
     ]
 }
 
 /// Builds the tab-bar context menu.
-pub fn tab_menu_items() -> Vec<ContextMenuItem> {
+pub fn tab_menu_items(language: Language) -> Vec<ContextMenuItem> {
     vec![
-        menu_item("Close", ContextAction::Close),
-        menu_item("Close Others", ContextAction::CloseOthers),
-        menu_item("Close All", ContextAction::CloseAll),
-        separated(menu_item("Copy Path", ContextAction::CopyPath)),
-        menu_item("Copy Name", ContextAction::CopyName),
+        menu_item(tr(language, TextKey::Close), ContextAction::Close),
+        menu_item(
+            tr(language, TextKey::CloseOthers),
+            ContextAction::CloseOthers,
+        ),
+        menu_item(tr(language, TextKey::CloseAll), ContextAction::CloseAll),
+        separated(menu_item(
+            tr(language, TextKey::CopyPath),
+            ContextAction::CopyPath,
+        )),
+        menu_item(tr(language, TextKey::CopyName), ContextAction::CopyName),
     ]
 }
 
 /// Builds the editor context menu. Formatting entries are only produced for
 /// Markdown editors and are disabled for read-only content.
-pub fn editor_menu_items(is_markdown: bool, read_only: bool) -> Vec<ContextMenuItem> {
-    let cut = menu_item("Cut", ContextAction::Cut);
-    let paste = menu_item("Paste", ContextAction::Paste);
+pub fn editor_menu_items(
+    language: Language,
+    is_markdown: bool,
+    read_only: bool,
+) -> Vec<ContextMenuItem> {
+    let cut = menu_item(tr(language, TextKey::Cut), ContextAction::Cut);
+    let paste = menu_item(tr(language, TextKey::Paste), ContextAction::Paste);
     let mut items = vec![
         if read_only { disabled(cut) } else { cut },
-        menu_item("Copy", ContextAction::Copy),
+        menu_item(tr(language, TextKey::Copy), ContextAction::Copy),
         if read_only { disabled(paste) } else { paste },
-        menu_item("Select All", ContextAction::SelectAll),
+        menu_item(tr(language, TextKey::SelectAll), ContextAction::SelectAll),
     ];
     if !is_markdown {
         return items;
     }
     let formatting = [
-        ("Bold", FormatAction::Bold),
-        ("Italic", FormatAction::Italic),
-        ("Strikethrough", FormatAction::Strikethrough),
-        ("Inline Code", FormatAction::InlineCode),
-        ("Heading 1", FormatAction::Heading1),
-        ("Heading 2", FormatAction::Heading2),
-        ("Heading 3", FormatAction::Heading3),
-        ("Bullet List", FormatAction::BulletList),
-        ("Numbered List", FormatAction::NumberedList),
-        ("Task List", FormatAction::TaskList),
-        ("Quote", FormatAction::Quote),
-        ("Code Block", FormatAction::CodeBlock),
-        ("Link", FormatAction::Link),
+        (TextKey::FormatBold, FormatAction::Bold),
+        (TextKey::FormatItalic, FormatAction::Italic),
+        (TextKey::FormatStrikethrough, FormatAction::Strikethrough),
+        (TextKey::FormatInlineCode, FormatAction::InlineCode),
+        (TextKey::FormatHeading1, FormatAction::Heading1),
+        (TextKey::FormatHeading2, FormatAction::Heading2),
+        (TextKey::FormatHeading3, FormatAction::Heading3),
+        (TextKey::FormatBulletList, FormatAction::BulletList),
+        (TextKey::FormatNumberedList, FormatAction::NumberedList),
+        (TextKey::FormatTaskList, FormatAction::TaskList),
+        (TextKey::FormatQuote, FormatAction::Quote),
+        (TextKey::FormatCodeBlock, FormatAction::CodeBlock),
+        (TextKey::FormatLink, FormatAction::Link),
     ];
-    for (index, (label, action)) in formatting.into_iter().enumerate() {
-        let mut item = menu_item(label, ContextAction::Format(action));
+    for (index, (label_key, action)) in formatting.into_iter().enumerate() {
+        let mut item = menu_item(tr(language, label_key), ContextAction::Format(action));
         if read_only {
             item = disabled(item);
         }
@@ -186,16 +223,16 @@ pub fn editor_menu_items(is_markdown: bool, read_only: bool) -> Vec<ContextMenuI
 }
 
 /// Builds menu items for any supported target.
-pub fn items_for_target(target: &ContextTarget) -> Vec<ContextMenuItem> {
+pub fn items_for_target(language: Language, target: &ContextTarget) -> Vec<ContextMenuItem> {
     match target {
         ContextTarget::Tree {
             selection, is_dir, ..
         } => {
             let single_file = selection.len() == 1 && !*is_dir;
-            tree_menu_items(selection, *is_dir, single_file)
+            tree_menu_items(language, selection, *is_dir, single_file)
         }
-        ContextTarget::Tab { .. } => tab_menu_items(),
-        ContextTarget::Editor => editor_menu_items(false, false),
+        ContextTarget::Tab { .. } => tab_menu_items(language),
+        ContextTarget::Editor => editor_menu_items(language, false, false),
     }
 }
 
@@ -281,7 +318,7 @@ mod tests {
     #[test]
     fn single_file_menu_contains_expected_actions_and_danger_delete() {
         let selection = vec![PathBuf::from("note.md")];
-        let items = tree_menu_items(&selection, false, true);
+        let items = tree_menu_items(Language::English, &selection, false, true);
         assert_eq!(
             actions(&items),
             vec![
@@ -298,6 +335,9 @@ mod tests {
             ]
         );
         assert_eq!(items[0].label, "Open");
+        let turkish = tree_menu_items(Language::Turkish, &selection, false, true);
+        assert_eq!(turkish[0].label, "Aç");
+        assert_eq!(turkish[1].label, "Yeni Dosya");
         let delete = items
             .iter()
             .find(|item| item.action == ContextAction::Delete)
@@ -309,7 +349,7 @@ mod tests {
     #[test]
     fn single_directory_menu_uses_toggle_label() {
         let selection = vec![PathBuf::from("docs")];
-        let items = tree_menu_items(&selection, true, false);
+        let items = tree_menu_items(Language::English, &selection, true, false);
         assert_eq!(items[0].label, "Toggle");
         assert_eq!(items[0].action, ContextAction::Open);
         assert!(
@@ -322,7 +362,7 @@ mod tests {
     #[test]
     fn multi_selection_menu_has_duplicate_copy_paths_refresh_and_count() {
         let selection = vec![PathBuf::from("a.md"), PathBuf::from("dir")];
-        let items = tree_menu_items(&selection, false, false);
+        let items = tree_menu_items(Language::English, &selection, false, false);
         assert_eq!(
             actions(&items),
             vec![
@@ -391,7 +431,7 @@ mod tests {
             primary: PathBuf::from("a.md"),
             is_dir: false,
         };
-        let items = items_for_target(&target);
+        let items = items_for_target(Language::English, &target);
         assert_eq!(
             items.first().map(|item| &item.action),
             Some(&ContextAction::Open)
@@ -400,7 +440,7 @@ mod tests {
 
     #[test]
     fn tab_menu_contains_close_variants_and_copy_actions() {
-        let items = tab_menu_items();
+        let items = tab_menu_items(Language::English);
         assert_eq!(
             actions(&items),
             vec![
@@ -421,12 +461,15 @@ mod tests {
         let target = ContextTarget::Tab {
             path: PathBuf::from("note.md"),
         };
-        assert_eq!(actions(&items_for_target(&target)), actions(&items));
+        assert_eq!(
+            actions(&items_for_target(Language::English, &target)),
+            actions(&items)
+        );
     }
 
     #[test]
     fn editor_menu_for_markdown_includes_formatting_with_separator() {
-        let items = editor_menu_items(true, false);
+        let items = editor_menu_items(Language::English, true, false);
         assert_eq!(items.len(), 4 + 13);
         assert_eq!(
             actions(&items)[..4],
@@ -469,7 +512,7 @@ mod tests {
 
     #[test]
     fn editor_menu_for_plain_omits_formatting() {
-        let items = editor_menu_items(false, false);
+        let items = editor_menu_items(Language::English, false, false);
         assert_eq!(
             actions(&items),
             vec![
@@ -484,7 +527,7 @@ mod tests {
 
     #[test]
     fn editor_menu_disables_mutations_when_read_only() {
-        let markdown = editor_menu_items(true, true);
+        let markdown = editor_menu_items(Language::English, true, true);
         assert!(
             markdown
                 .iter()
@@ -507,7 +550,7 @@ mod tests {
                 .all(|item| !item.enabled)
         );
 
-        let plain = editor_menu_items(false, true);
+        let plain = editor_menu_items(Language::English, false, true);
         assert_eq!(plain.len(), 4);
         assert!(!plain[0].enabled);
         assert!(plain[1].enabled);

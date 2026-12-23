@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, DispatchPhase, EventEmitter, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Styled, Window, canvas, div,
-    point, px,
+    ClickEvent, Context, EventEmitter, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollHandle, SharedString, Styled, Window, div, point, px,
 };
 use notes_core::Workspace;
 
+use crate::i18n::{Language, TextKey, tr, tr_args};
 use crate::tabs::FileKind;
 use crate::theme::Theme;
 
@@ -90,12 +90,13 @@ pub struct FileTree {
     selection_anchor: Option<PathBuf>,
     scroll_handle: ScrollHandle,
     theme: Theme,
+    language: Language,
 }
 
 impl EventEmitter<FileTreeEvent> for FileTree {}
 
 impl FileTree {
-    pub fn new(theme: Theme) -> Self {
+    pub fn new(theme: Theme, language: Language) -> Self {
         Self {
             root: None,
             nodes: Vec::new(),
@@ -105,11 +106,17 @@ impl FileTree {
             selection_anchor: None,
             scroll_handle: ScrollHandle::new(),
             theme,
+            language,
         }
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
         cx.notify();
     }
 
@@ -206,8 +213,11 @@ impl FileTree {
             0,
             &previously_expanded,
         ) {
-            cx.emit(FileTreeEvent::Error(format!(
-                "Could not read folder: {err}"
+            let error = err.to_string();
+            cx.emit(FileTreeEvent::Error(tr_args(
+                self.language,
+                TextKey::CouldNotReadFolder,
+                &[&error],
             )));
         }
         cx.notify();
@@ -232,8 +242,11 @@ impl FileTree {
             0,
             &previously_expanded,
         ) {
-            cx.emit(FileTreeEvent::Error(format!(
-                "Could not refresh folder: {err}"
+            let error = err.to_string();
+            cx.emit(FileTreeEvent::Error(tr_args(
+                self.language,
+                TextKey::CouldNotRefreshFolder,
+                &[&error],
             )));
         }
         let visible: HashSet<PathBuf> = self.nodes.iter().map(|node| node.path.clone()).collect();
@@ -320,9 +333,12 @@ impl FileTree {
                 cx.notify();
             }
             Err(err) => {
-                cx.emit(FileTreeEvent::Error(format!(
-                    "Could not open {}: {err}",
-                    path.display()
+                let path_text = path.display().to_string();
+                let error = err.to_string();
+                cx.emit(FileTreeEvent::Error(tr_args(
+                    self.language,
+                    TextKey::CouldNotOpenFolderItem,
+                    &[&path_text, &error],
                 )));
             }
         }
@@ -427,6 +443,7 @@ impl Render for FileTree {
         let rows = self.nodes.iter().enumerate().map(|(index, node)| {
             let path = node.path.clone();
             let click_path = path.clone();
+            let right_click_path = path.clone();
             let is_dir = node.is_dir;
             let is_selected = selected.contains(&path);
             let is_primary = primary.as_deref() == Some(path.as_path());
@@ -486,6 +503,17 @@ impl Render for FileTree {
                         .child(icon),
                 )
                 .child(div().flex_1().truncate().child(node.name.clone()))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        this.on_row_right_click(
+                            right_click_path.clone(),
+                            is_dir,
+                            event.position,
+                            cx,
+                        );
+                    }),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                     let modifiers = event.modifiers();
                     let ctrl = modifiers.control || modifiers.platform;
@@ -493,52 +521,11 @@ impl Render for FileTree {
                 }))
         });
 
-        let entity = cx.entity();
-        let nodes_for_right_click = self.nodes.clone();
-        let scroll_handle = self.scroll_handle.clone();
         div()
             .id("file-tree")
             .relative()
             .size_full()
             .bg(theme.sidebar_bg)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _cx| {
-                        let entity = entity.clone();
-                        let nodes = nodes_for_right_click.clone();
-                        let scroll_handle = scroll_handle.clone();
-                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
-                            if phase != DispatchPhase::Capture
-                                || ev.button != MouseButton::Right
-                                || !bounds.contains(&ev.position)
-                            {
-                                return;
-                            }
-                            let offset_y = scroll_handle.offset().y.as_f32();
-                            let relative_y =
-                                ev.position.y.as_f32() - bounds.top().as_f32() - offset_y;
-                            if relative_y < 0.0 {
-                                return;
-                            }
-                            let index = (relative_y / TREE_ROW_HEIGHT).floor() as usize;
-                            let Some(node) = nodes.get(index) else {
-                                return;
-                            };
-                            let path = node.path.clone();
-                            let is_dir = node.is_dir;
-                            let position = ev.position;
-                            entity.update(cx, |this, cx| {
-                                this.on_row_right_click(path, is_dir, position, cx);
-                            });
-                        });
-                    },
-                )
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full(),
-            )
             .child(
                 div()
                     .id("file-tree-scroll")
@@ -553,7 +540,7 @@ impl Render for FileTree {
                                 .p_3()
                                 .text_sm()
                                 .text_color(theme.muted_text)
-                                .child("Folder is empty"),
+                                .child(tr(self.language, TextKey::TreeEmpty)),
                         )
                     })
                     .children(rows),

@@ -1,7 +1,7 @@
 //! Persistent application configuration stored as a tiny JSON document.
 //!
 //! The format is intentionally limited to:
-//! `{"theme":"dark","last_folder":"/path/to/notes","sidebar_width":240,"preview_ratio":0.5}`
+//! `{"theme":"dark","language":"en","last_folder":"/path/to/notes","sidebar_width":240,"preview_ratio":0.5}`
 //! so the app can avoid pulling in a serialization dependency.
 
 use std::env;
@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{Language, TextKey, tr};
 use crate::theme::ThemeKind;
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
@@ -42,6 +43,7 @@ pub fn clamp_preview_ratio(ratio: f32) -> f32 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub theme: ThemeKind,
+    pub language: Language,
     pub last_folder: Option<PathBuf>,
     pub sidebar_width: f32,
     pub preview_ratio: f32,
@@ -51,6 +53,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: ThemeKind::Dark,
+            language: Language::English,
             last_folder: None,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             preview_ratio: DEFAULT_PREVIEW_RATIO,
@@ -80,7 +83,7 @@ impl Config {
         let path = Self::default_path().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "could not determine the config directory",
+                tr(self.language, TextKey::ConfigDirUnavailable),
             )
         })?;
         self.save_to(&path)
@@ -125,6 +128,9 @@ impl Config {
         let mut output = String::from("{\"theme\":\"");
         output.push_str(self.theme.as_str());
         output.push('"');
+        output.push_str(",\"language\":\"");
+        output.push_str(self.language.code());
+        output.push('"');
         if let Some(folder) = &self.last_folder {
             output.push_str(",\"last_folder\":\"");
             let folder = folder.to_string_lossy();
@@ -165,6 +171,14 @@ impl Config {
                 "theme" => {
                     let value = reader.parse_string()?;
                     config.theme = ThemeKind::parse(&value)?;
+                }
+                "language" => {
+                    if reader.peek() == Some(b'"') {
+                        let value = reader.parse_string()?;
+                        config.language = Language::from_code(&value).unwrap_or(Language::English);
+                    } else {
+                        reader.skip_value(0)?;
+                    }
                 }
                 "last_folder" => {
                     if reader.peek() == Some(b'"') {
@@ -433,6 +447,7 @@ mod tests {
     fn json_round_trips_theme_folder_and_layout() {
         let config = Config {
             theme: ThemeKind::Light,
+            language: Language::Turkish,
             last_folder: Some(PathBuf::from("/tmp/my notes")),
             sidebar_width: 321.5,
             preview_ratio: 0.65,
@@ -440,7 +455,7 @@ mod tests {
         let json = config.to_json();
         assert_eq!(
             json.trim(),
-            r#"{"theme":"light","last_folder":"/tmp/my notes","sidebar_width":321.5,"preview_ratio":0.65}"#
+            r#"{"theme":"light","language":"tr","last_folder":"/tmp/my notes","sidebar_width":321.5,"preview_ratio":0.65}"#
         );
         assert_eq!(Config::from_json(&json), Some(config));
     }
@@ -455,7 +470,7 @@ mod tests {
         let json = config.to_json();
         assert_eq!(
             json.trim(),
-            r#"{"theme":"dark","sidebar_width":240,"preview_ratio":0.5}"#
+            r#"{"theme":"dark","language":"en","sidebar_width":240,"preview_ratio":0.5}"#
         );
         assert_eq!(Config::from_json(&json), Some(config));
     }
@@ -517,6 +532,7 @@ mod tests {
         let path = temp_config_path("roundtrip");
         let config = Config {
             theme: ThemeKind::Light,
+            language: Language::German,
             last_folder: Some(PathBuf::from("/home/user/notes")),
             sidebar_width: 410.0,
             preview_ratio: 0.7,
@@ -537,8 +553,42 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.theme, ThemeKind::Dark);
         assert_eq!(config.last_folder, None);
+        assert_eq!(config.language, Language::English);
         assert_eq!(config.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(config.preview_ratio, DEFAULT_PREVIEW_RATIO);
+    }
+
+    #[test]
+    fn language_round_trips_and_malformed_values_fall_back_to_english() {
+        for language in [Language::English, Language::Turkish, Language::German] {
+            let config = Config {
+                language,
+                ..Config::default()
+            };
+            assert_eq!(Config::from_json(&config.to_json()), Some(config));
+        }
+        assert_eq!(
+            Config::from_json(r#"{"theme":"light","language":"fr","last_folder":"/x"}"#),
+            Some(Config {
+                theme: ThemeKind::Light,
+                language: Language::English,
+                last_folder: Some(PathBuf::from("/x")),
+                ..Config::default()
+            })
+        );
+        assert_eq!(
+            Config::from_json(r#"{"theme":"dark","language":42}"#),
+            Some(Config::default())
+        );
+        assert_eq!(
+            Config::from_json(r#"{"theme":"light","last_folder":"/x"}"#),
+            Some(Config {
+                theme: ThemeKind::Light,
+                language: Language::English,
+                last_folder: Some(PathBuf::from("/x")),
+                ..Config::default()
+            })
+        );
     }
 
     #[test]

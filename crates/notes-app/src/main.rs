@@ -5,6 +5,7 @@ mod config;
 mod context_menu;
 mod editor;
 mod format;
+mod i18n;
 mod keymap;
 mod palette;
 mod pdf_view;
@@ -21,17 +22,21 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::app::AppShell;
+use crate::config::Config;
+use crate::i18n::{TextKey, tr};
 
 fn main() {
+    let language = Config::load().language;
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             keymap::bind_keys(cx);
+            let title = SharedString::from(tr(language, TextKey::AppTitle));
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("Notes")),
+                        title: Some(title),
                         appears_transparent: false,
                         ..Default::default()
                     }),

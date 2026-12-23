@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::{Language, TextKey, tr, tr_args};
+
 pub const MAX_PALETTE_ITEMS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,22 +12,31 @@ pub enum PaletteAction {
     ToggleTheme,
     ToggleSidebar,
     TogglePreview,
+    SetLanguage(Language),
 }
 
 impl PaletteAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::OpenFolder,
         Self::ToggleTheme,
         Self::ToggleSidebar,
         Self::TogglePreview,
+        Self::SetLanguage(Language::English),
+        Self::SetLanguage(Language::Turkish),
+        Self::SetLanguage(Language::German),
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self, language: Language) -> String {
         match self {
-            Self::OpenFolder => "Open Folder",
-            Self::ToggleTheme => "Toggle Theme",
-            Self::ToggleSidebar => "Toggle Sidebar",
-            Self::TogglePreview => "Toggle Preview",
+            Self::OpenFolder => tr(language, TextKey::OpenFolder).to_string(),
+            Self::ToggleTheme => tr(language, TextKey::ToggleTheme).to_string(),
+            Self::ToggleSidebar => tr(language, TextKey::ToggleSidebar).to_string(),
+            Self::TogglePreview => tr(language, TextKey::TogglePreview).to_string(),
+            Self::SetLanguage(target) => tr_args(
+                language,
+                TextKey::CommandSetLanguage,
+                &[target.display_name()],
+            ),
         }
     }
 }
@@ -37,20 +48,20 @@ pub enum PaletteItem {
 }
 
 impl PaletteItem {
-    pub fn title(&self) -> String {
+    pub fn title(&self, language: Language) -> String {
         match self {
             Self::File(path) => path.file_name().map_or_else(
                 || path.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             ),
-            Self::Command(action) => action.label().to_string(),
+            Self::Command(action) => action.label(language),
         }
     }
 
-    pub fn detail(&self) -> String {
+    pub fn detail(&self, language: Language) -> String {
         match self {
             Self::File(path) => path.display().to_string(),
-            Self::Command(_) => "Command".to_string(),
+            Self::Command(_) => tr(language, TextKey::PaletteCommandDetail).to_string(),
         }
     }
 }
@@ -61,13 +72,13 @@ impl PaletteItem {
 /// name. With a non-empty query, file-name and command-label matches come
 /// before path-only file matches, then items are ordered alphabetically by
 /// title/path.
-pub fn filter_palette(query: &str, files: &[PathBuf]) -> Vec<PaletteItem> {
+pub fn filter_palette(language: Language, query: &str, files: &[PathBuf]) -> Vec<PaletteItem> {
     let needle = query.trim().to_lowercase();
     let mut matched: Vec<(u8, String, String, PaletteItem)> = Vec::new();
 
     if needle.is_empty() {
         for action in PaletteAction::ALL {
-            let label = action.label().to_lowercase();
+            let label = action.label(language).to_lowercase();
             matched.push((0, label, String::new(), PaletteItem::Command(action)));
         }
         for file in files {
@@ -95,7 +106,7 @@ pub fn filter_palette(query: &str, files: &[PathBuf]) -> Vec<PaletteItem> {
             matched.push((tier, name, path_lower, PaletteItem::File(file.clone())));
         }
         for action in PaletteAction::ALL {
-            let label = action.label().to_lowercase();
+            let label = action.label(language).to_lowercase();
             if label.contains(&needle) {
                 matched.push((0, label, String::new(), PaletteItem::Command(action)));
             }
@@ -137,18 +148,24 @@ mod tests {
 
     #[test]
     fn empty_query_lists_commands_then_sorted_files() {
-        let items = filter_palette("", &files());
-        assert_eq!(items.len(), 8);
+        let items = filter_palette(Language::English, "", &files());
+        assert_eq!(items.len(), 11);
         assert_eq!(
-            &items[..4],
+            &items[..7],
             &[
+                PaletteItem::Command(PaletteAction::SetLanguage(Language::German)),
+                PaletteItem::Command(PaletteAction::SetLanguage(Language::English)),
+                PaletteItem::Command(PaletteAction::SetLanguage(Language::Turkish)),
                 PaletteItem::Command(PaletteAction::OpenFolder),
                 PaletteItem::Command(PaletteAction::TogglePreview),
                 PaletteItem::Command(PaletteAction::ToggleSidebar),
                 PaletteItem::Command(PaletteAction::ToggleTheme),
             ]
         );
-        let file_titles: Vec<String> = items[4..].iter().map(PaletteItem::title).collect();
+        let file_titles: Vec<String> = items[7..]
+            .iter()
+            .map(|item| item.title(Language::English))
+            .collect();
         assert_eq!(
             file_titles,
             vec!["alpha.txt", "deep.md", "note.md", "zeta.md"]
@@ -157,7 +174,7 @@ mod tests {
 
     #[test]
     fn non_empty_query_orders_file_name_matches_before_path_only_matches() {
-        let items = filter_palette("NOTE", &files());
+        let items = filter_palette(Language::English, "NOTE", &files());
         let paths: Vec<PathBuf> = items
             .into_iter()
             .filter_map(|item| match item {
@@ -176,10 +193,10 @@ mod tests {
 
     #[test]
     fn commands_match_by_label_case_insensitively() {
-        let items = filter_palette("theme", &files());
+        let items = filter_palette(Language::English, "theme", &files());
         assert!(items.contains(&PaletteItem::Command(PaletteAction::ToggleTheme)));
         assert_eq!(items.len(), 1);
-        let items = filter_palette("toggle", &files());
+        let items = filter_palette(Language::English, "toggle", &files());
         assert_eq!(
             items,
             vec![
@@ -188,11 +205,20 @@ mod tests {
                 PaletteItem::Command(PaletteAction::ToggleTheme),
             ]
         );
+        let language_items = filter_palette(Language::English, "language", &files());
+        assert_eq!(language_items.len(), 3);
+        assert!(
+            language_items.contains(&PaletteItem::Command(PaletteAction::SetLanguage(
+                Language::Turkish
+            )))
+        );
+        let turkish_items = filter_palette(Language::Turkish, "dil", &files());
+        assert_eq!(turkish_items.len(), 3);
     }
 
     #[test]
     fn unmatched_query_returns_empty() {
-        assert!(filter_palette("does-not-exist", &files()).is_empty());
+        assert!(filter_palette(Language::English, "does-not-exist", &files()).is_empty());
     }
 
     #[test]
@@ -208,10 +234,17 @@ mod tests {
     #[test]
     fn item_title_and_detail_are_readable() {
         let file = PaletteItem::File(PathBuf::from("notes/todo.md"));
-        assert_eq!(file.title(), "todo.md");
-        assert_eq!(file.detail(), "notes/todo.md");
+        assert_eq!(file.title(Language::English), "todo.md");
+        assert_eq!(file.detail(Language::English), "notes/todo.md");
         let command = PaletteItem::Command(PaletteAction::ToggleTheme);
-        assert_eq!(command.title(), "Toggle Theme");
-        assert_eq!(command.detail(), "Command");
+        assert_eq!(command.title(Language::English), "Toggle Theme");
+        assert_eq!(command.detail(Language::English), "Command");
+        assert_eq!(command.title(Language::German), "Design umschalten");
+        assert_eq!(command.detail(Language::Turkish), "Komut");
+        let language_command = PaletteItem::Command(PaletteAction::SetLanguage(Language::Turkish));
+        assert_eq!(
+            language_command.title(Language::English),
+            "Language: Türkçe"
+        );
     }
 }

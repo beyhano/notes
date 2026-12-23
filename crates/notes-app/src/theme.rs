@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use gpui::{Rgba, rgb};
 
+use crate::i18n::{Language, TextKey, tr};
+
 /// The two theme variants supported by the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeKind {
@@ -20,10 +22,10 @@ impl ThemeKind {
         }
     }
 
-    pub const fn display_name(self) -> &'static str {
+    pub fn display_name(self, language: Language) -> &'static str {
         match self {
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::Light => tr(language, TextKey::ThemeLight),
+            Self::Dark => tr(language, TextKey::ThemeDark),
         }
     }
 

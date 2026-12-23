@@ -9,6 +9,7 @@ use gpui::{
 };
 use notes_core::{CoreError, DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfRenderer, clamp_dpi, page_count};
 
+use crate::i18n::{Language, TextKey, tr, tr_args};
 use crate::theme::Theme;
 
 pub const ZOOM_STEP: u32 = 25;
@@ -65,19 +66,37 @@ pub fn zoom_out_dpi(dpi: u32) -> u32 {
     clamp_dpi(dpi.saturating_sub(ZOOM_STEP))
 }
 
-pub fn dpi_label(dpi: u32) -> String {
-    format!("{} DPI", clamp_dpi(dpi))
+pub fn dpi_label(language: Language, dpi: u32) -> String {
+    let dpi = clamp_dpi(dpi).to_string();
+    tr_args(language, TextKey::PdfDpiLabel, &[&dpi])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PdfFailure {
+    ToolMissing(String),
+    Other(String),
+}
+
+impl PdfFailure {
+    fn from_core(error: &CoreError) -> Self {
+        match error {
+            CoreError::PdfToolMissing(tool) => Self::ToolMissing(tool.clone()),
+            _ => Self::Other(error.to_string()),
+        }
+    }
+
+    fn format(&self, language: Language) -> String {
+        match self {
+            Self::ToolMissing(tool) => tr_args(language, TextKey::PdfPreviewRequires, &[tool]),
+            Self::Other(message) => tr_args(language, TextKey::PdfCouldNotLoad, &[message]),
+        }
+    }
 }
 
 /// Formats a PDF error for the preview pane, giving a clear install hint when
 /// a poppler tool is missing.
-pub fn format_pdf_error(error: &CoreError) -> String {
-    match error {
-        CoreError::PdfToolMissing(tool) => {
-            format!("PDF preview requires {tool} (poppler-utils). Install it to view PDFs.")
-        }
-        _ => format!("Could not load PDF: {error}"),
-    }
+pub fn format_pdf_error(language: Language, error: &CoreError) -> String {
+    PdfFailure::from_core(error).format(language)
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
@@ -90,14 +109,15 @@ pub struct PdfView {
     dpi: u32,
     rendered_path: Option<PathBuf>,
     loading: bool,
-    error: Option<String>,
+    failure: Option<PdfFailure>,
     theme: Theme,
+    language: Language,
     generation: u64,
     renderer: PdfRenderer,
 }
 
 impl PdfView {
-    pub fn new(theme: Theme, _cx: &mut Context<Self>) -> Self {
+    pub fn new(theme: Theme, language: Language, _cx: &mut Context<Self>) -> Self {
         Self {
             active_path: None,
             workspace_root: PathBuf::new(),
@@ -106,8 +126,9 @@ impl PdfView {
             dpi: DEFAULT_DPI,
             rendered_path: None,
             loading: false,
-            error: None,
+            failure: None,
             theme,
+            language,
             generation: 0,
             renderer: PdfRenderer::with_default_cache(),
         }
@@ -115,6 +136,14 @@ impl PdfView {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        if let Some(failure) = &self.failure {
+            cx.emit(PdfViewEvent::Error(failure.format(language)));
+        }
         cx.notify();
     }
 
@@ -127,7 +156,7 @@ impl PdfView {
         self.dpi = DEFAULT_DPI;
         self.rendered_path = None;
         self.loading = false;
-        self.error = None;
+        self.failure = None;
         cx.emit(PdfViewEvent::Cleared);
         cx.notify();
     }
@@ -136,7 +165,7 @@ impl PdfView {
     /// asynchronously fetching the page count and rendering page 1.
     pub fn load(&mut self, pdf_path: PathBuf, workspace_root: PathBuf, cx: &mut Context<Self>) {
         if self.active_path.as_deref() == Some(pdf_path.as_path())
-            && (self.loading || (self.page_count > 0 && self.error.is_none()))
+            && (self.loading || (self.page_count > 0 && self.failure.is_none()))
         {
             cx.notify();
             return;
@@ -151,7 +180,7 @@ impl PdfView {
         self.dpi = DEFAULT_DPI;
         self.rendered_path = None;
         self.loading = true;
-        self.error = None;
+        self.failure = None;
         cx.emit(PdfViewEvent::Cleared);
 
         let abs_path = workspace_root.join(&pdf_path);
@@ -181,7 +210,7 @@ impl PdfView {
                         this.page_count = page_count;
                         this.page = 1;
                         this.rendered_path = Some(rendered);
-                        this.error = None;
+                        this.failure = None;
                         cx.emit(PdfViewEvent::Loaded {
                             page: 1,
                             page_count,
@@ -189,10 +218,11 @@ impl PdfView {
                         });
                     }
                     Err(err) => {
-                        let message = format_pdf_error(&err);
+                        let failure = PdfFailure::from_core(&err);
+                        let message = format_pdf_error(this.language, &err);
                         this.page_count = 0;
                         this.rendered_path = None;
-                        this.error = Some(message.clone());
+                        this.failure = Some(failure);
                         cx.emit(PdfViewEvent::Error(message));
                     }
                 }
@@ -225,7 +255,7 @@ impl PdfView {
             return;
         }
         let target = clamp_page(page, self.page_count);
-        if target != self.page || self.error.is_some() {
+        if target != self.page || self.failure.is_some() {
             self.page = target;
             self.render_current(cx);
         }
@@ -273,11 +303,13 @@ impl PdfView {
     /// Short page/zoom summary for the status bar while a PDF is active.
     pub fn status_label(&self) -> Option<String> {
         if self.active_path.is_some() && self.page_count > 0 {
-            Some(format!(
-                "Page {} / {} · {}",
-                self.page,
-                self.page_count,
-                dpi_label(self.dpi)
+            let page = self.page.to_string();
+            let count = self.page_count.to_string();
+            let dpi = dpi_label(self.language, self.dpi);
+            Some(tr_args(
+                self.language,
+                TextKey::PdfStatusPage,
+                &[&page, &count, &dpi],
             ))
         } else {
             None
@@ -298,7 +330,7 @@ impl PdfView {
         let page = self.page;
         let dpi = self.dpi;
         self.loading = true;
-        self.error = None;
+        self.failure = None;
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -316,7 +348,7 @@ impl PdfView {
                 match result {
                     Ok(rendered) => {
                         this.rendered_path = Some(rendered);
-                        this.error = None;
+                        this.failure = None;
                         cx.emit(PdfViewEvent::Loaded {
                             page: this.page,
                             page_count: this.page_count,
@@ -324,9 +356,10 @@ impl PdfView {
                         });
                     }
                     Err(err) => {
-                        let message = format_pdf_error(&err);
+                        let failure = PdfFailure::from_core(&err);
+                        let message = format_pdf_error(this.language, &err);
                         this.rendered_path = None;
-                        this.error = Some(message.clone());
+                        this.failure = Some(failure);
                         cx.emit(PdfViewEvent::Error(message));
                     }
                 }
@@ -370,9 +403,11 @@ impl PdfView {
         let can_zoom_out = has_pdf && self.dpi > MIN_DPI;
         let can_zoom_in = has_pdf && self.dpi < MAX_DPI;
         let page_label = if self.page_count == 0 {
-            "Page - / -".to_string()
+            tr(self.language, TextKey::PdfPageEmpty).to_string()
         } else {
-            format!("Page {} / {}", self.page, self.page_count)
+            let page = self.page.to_string();
+            let count = self.page_count.to_string();
+            tr_args(self.language, TextKey::PdfPageLabel, &[&page, &count])
         };
 
         div()
@@ -389,14 +424,14 @@ impl PdfView {
             .text_xs()
             .child(pdf_button(
                 "pdf-prev",
-                "Prev".to_string(),
+                tr(self.language, TextKey::PdfPrev).to_string(),
                 can_prev,
                 theme,
                 cx.listener(Self::on_prev_click),
             ))
             .child(pdf_button(
                 "pdf-next",
-                "Next".to_string(),
+                tr(self.language, TextKey::PdfNext).to_string(),
                 can_next,
                 theme,
                 cx.listener(Self::on_next_click),
@@ -412,7 +447,7 @@ impl PdfView {
             ))
             .child(pdf_button(
                 "pdf-zoom-reset",
-                dpi_label(self.dpi),
+                dpi_label(self.language, self.dpi),
                 has_pdf,
                 theme,
                 cx.listener(Self::on_zoom_reset_click),
@@ -462,10 +497,12 @@ fn pdf_button(
 impl Render for PdfView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let language = self.language;
         let toolbar = self.render_toolbar(theme, cx);
-        let is_message = self.error.is_some() || self.loading || self.rendered_path.is_none();
+        let is_message = self.failure.is_some() || self.loading || self.rendered_path.is_none();
 
-        let body: AnyElement = if let Some(error) = &self.error {
+        let body: AnyElement = if let Some(failure) = &self.failure {
+            let error = failure.format(language);
             div()
                 .max_w(px(520.0))
                 .p_4()
@@ -478,14 +515,16 @@ impl Render for PdfView {
                 .gap_2()
                 .text_sm()
                 .text_color(theme.danger)
-                .child("Could not display PDF")
-                .child(div().text_color(theme.text).child(error.clone()))
+                .child(tr(language, TextKey::PdfCouldNotDisplay))
+                .child(div().text_color(theme.text).child(error))
                 .into_any_element()
         } else if self.loading {
             let message = if self.page_count > 0 {
-                format!("Loading page {} of {}…", self.page, self.page_count)
+                let page = self.page.to_string();
+                let count = self.page_count.to_string();
+                tr_args(language, TextKey::PdfLoadingPage, &[&page, &count])
             } else {
-                "Loading PDF…".to_string()
+                tr(language, TextKey::PdfLoading).to_string()
             };
             div()
                 .p_8()
@@ -498,7 +537,7 @@ impl Render for PdfView {
                 .p_8()
                 .text_sm()
                 .text_color(theme.muted_text)
-                .child("No PDF open")
+                .child(tr(language, TextKey::PdfNoPdfOpen))
                 .into_any_element()
         } else if let Some(path) = &self.rendered_path {
             let path = path.clone();
@@ -510,7 +549,7 @@ impl Render for PdfView {
                         .p_4()
                         .text_sm()
                         .text_color(theme.danger)
-                        .child("Could not display rendered page.")
+                        .child(tr(language, TextKey::PdfCouldNotDisplayRendered))
                         .into_any_element()
                 })
                 .into_any_element()
@@ -519,7 +558,7 @@ impl Render for PdfView {
                 .p_8()
                 .text_sm()
                 .text_color(theme.muted_text)
-                .child("No page rendered")
+                .child(tr(language, TextKey::PdfNoPageRendered))
                 .into_any_element()
         };
 
@@ -601,20 +640,30 @@ mod tests {
 
     #[test]
     fn dpi_label_formats_clamped_dpi() {
-        assert_eq!(dpi_label(DEFAULT_DPI), "150 DPI");
-        assert_eq!(dpi_label(1), format!("{MIN_DPI} DPI"));
-        assert_eq!(dpi_label(9999), format!("{MAX_DPI} DPI"));
+        assert_eq!(dpi_label(Language::English, DEFAULT_DPI), "150 DPI");
+        assert_eq!(dpi_label(Language::English, 1), format!("{MIN_DPI} DPI"));
+        assert_eq!(dpi_label(Language::English, 9999), format!("{MAX_DPI} DPI"));
     }
 
     #[test]
     fn formats_missing_tool_and_other_errors() {
-        let missing = format_pdf_error(&CoreError::PdfToolMissing("pdftoppm".to_string()));
+        let missing = format_pdf_error(
+            Language::English,
+            &CoreError::PdfToolMissing("pdftoppm".to_string()),
+        );
         assert!(missing.contains("pdftoppm"));
         assert!(missing.contains("poppler-utils"));
         assert!(missing.contains("Install it"));
 
-        let other = format_pdf_error(&CoreError::Parse("bad pdf".to_string()));
+        let other = format_pdf_error(Language::English, &CoreError::Parse("bad pdf".to_string()));
         assert!(other.contains("bad pdf"));
         assert!(other.starts_with("Could not load PDF:"));
+
+        let german = format_pdf_error(
+            Language::German,
+            &CoreError::PdfToolMissing("pdftoppm".to_string()),
+        );
+        assert!(german.contains("poppler-utils"));
+        assert!(german.contains("Installieren"));
     }
 }

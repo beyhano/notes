@@ -23,6 +23,7 @@ use crate::config::{
 use crate::context_menu::{self, ContextAction, ContextMenuState, ContextTarget};
 use crate::editor::{Editor, EditorEvent, EditorSyntax, PromptInput};
 use crate::format::FormatAction;
+use crate::i18n::{Language, TextKey, tr, tr_args};
 use crate::keymap::{
     CancelPrompt, CloseContextMenu, CloseTab, FocusSearch, NewFile, NextTab, OpenFolder,
     OpenPalette, PaletteDown, PaletteUp, PrevTab, Save, SubmitPrompt, TogglePreview, ToggleSidebar,
@@ -142,6 +143,7 @@ pub struct AppShell {
     html_cache: HashMap<PathBuf, Result<Document, String>>,
     theme_kind: ThemeKind,
     theme: Theme,
+    language: Language,
     config: Config,
     sidebar_visible: bool,
     sidebar_width: f32,
@@ -182,7 +184,8 @@ impl AppShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
         let theme = Theme::for_kind(config.theme);
-        let tree = cx.new(|_| FileTree::new(theme));
+        let language = config.language;
+        let tree = cx.new(|_| FileTree::new(theme, language));
         let tree_subscription = cx.subscribe_in(
             &tree,
             window,
@@ -190,15 +193,16 @@ impl AppShell {
                 this.on_tree_event(event, window, cx);
             },
         );
-        let preview = cx.new(|cx| Preview::new(theme, cx));
-        let pdf_view = cx.new(|cx| PdfView::new(theme, cx));
+        let preview = cx.new(|cx| Preview::new(theme, language, cx));
+        let pdf_view = cx.new(|cx| PdfView::new(theme, language, cx));
         let preview_subscription = cx.subscribe_in(
             &preview,
             window,
             |this, _preview, event: &PreviewEvent, _window, cx| match event {
                 PreviewEvent::LinkClicked(url) => {
                     this.last_error = None;
-                    this.status_message = Some(format!("Link: {url}"));
+                    this.status_message =
+                        Some(tr_args(this.language, TextKey::StatusLink, &[url.as_str()]));
                     cx.notify();
                 }
             },
@@ -256,6 +260,7 @@ impl AppShell {
             html_cache: HashMap::new(),
             theme_kind: config.theme,
             theme,
+            language,
             config,
             sidebar_visible: true,
             sidebar_width,
@@ -295,7 +300,11 @@ impl AppShell {
             if folder.is_dir() {
                 shell.open_workspace(folder, window, cx);
             } else {
-                shell.status_message = Some(format!("Last folder not found: {}", folder.display()));
+                shell.status_message = Some(tr_args(
+                    language,
+                    TextKey::StatusLastFolderNotFound,
+                    &[&folder.display().to_string()],
+                ));
             }
         }
 
@@ -342,11 +351,19 @@ impl AppShell {
             .update(cx, |input, cx| input.clear(window, cx));
         self.last_error = None;
         self.pdf_error = None;
-        self.status_message = Some(format!("Opened {}", root.display()));
+        self.status_message = Some(tr_args(
+            self.language,
+            TextKey::StatusOpened,
+            &[&root.display().to_string()],
+        ));
         self.config.last_folder = Some(root);
         self.config.theme = self.theme_kind;
         if let Err(err) = self.config.save() {
-            self.last_error = Some(format!("Could not save config: {err}"));
+            self.last_error = Some(tr_args(
+                self.language,
+                TextKey::CouldNotSaveConfig,
+                &[&err.to_string()],
+            ));
         }
 
         window.focus(&self.focus_handle, cx);
@@ -429,7 +446,7 @@ impl AppShell {
             primary,
             is_dir,
         };
-        let items = context_menu::items_for_target(&target);
+        let items = context_menu::items_for_target(self.language, &target);
         self.context_menu = Some(ContextMenuState {
             position,
             items,
@@ -455,7 +472,8 @@ impl AppShell {
         let mut read_only = false;
         let content = if editable {
             let Some(workspace) = self.workspace.as_ref() else {
-                self.last_error = Some("Open a folder before opening files".to_string());
+                self.last_error =
+                    Some(tr(self.language, TextKey::OpenFolderBeforeOpening).to_string());
                 cx.notify();
                 return;
             };
@@ -467,13 +485,13 @@ impl AppShell {
                         content
                     }
                     Err(err) => {
-                        self.last_error = Some(open_error_message(&path, &err));
+                        self.last_error = Some(open_error_message(self.language, &path, &err));
                         cx.notify();
                         return;
                     }
                 },
                 Err(err) => {
-                    self.last_error = Some(open_error_message(&path, &err));
+                    self.last_error = Some(open_error_message(self.language, &path, &err));
                     cx.notify();
                     return;
                 }
@@ -482,10 +500,8 @@ impl AppShell {
             String::new()
         };
         if read_only {
-            self.status_message = Some(format!(
-                "Opened read-only: {} is larger than 2 MB",
-                display_name(&path)
-            ));
+            let name = display_name(&path);
+            self.status_message = Some(tr_args(self.language, TextKey::OpenedReadOnly, &[&name]));
         }
 
         tabs::open_file(&mut self.tabs, &mut self.active_tab, path.clone());
@@ -653,7 +669,13 @@ impl AppShell {
                         this.last_error = None;
                     }
                     Err(err) => {
-                        let message = format!("Could not parse {}: {err}", request_path.display());
+                        let path_text = request_path.display().to_string();
+                        let error_text = err.to_string();
+                        let message = tr_args(
+                            this.language,
+                            TextKey::CouldNotParseFile,
+                            &[&path_text, &error_text],
+                        );
                         this.preview.update(cx, |preview, cx| {
                             preview.set_error(message.clone(), request_path.clone(), root, cx);
                         });
@@ -750,11 +772,18 @@ impl AppShell {
             None => {
                 let result = match self.workspace.as_ref() {
                     Some(workspace) => match workspace.read(&path) {
-                        Ok(content) => parse_html(&content)
-                            .map_err(|err| format!("Could not parse {}: {err}", path.display())),
-                        Err(err) => Err(open_error_message(&path, &err)),
+                        Ok(content) => parse_html(&content).map_err(|err| {
+                            let path_text = path.display().to_string();
+                            let error_text = err.to_string();
+                            tr_args(
+                                self.language,
+                                TextKey::CouldNotParseFile,
+                                &[&path_text, &error_text],
+                            )
+                        }),
+                        Err(err) => Err(open_error_message(self.language, &path, &err)),
                     },
-                    None => Err("No folder is open".to_string()),
+                    None => Err(tr(self.language, TextKey::NoFolderIsOpen).to_string()),
                 };
                 self.html_cache.insert(path.clone(), result.clone());
                 result
@@ -802,7 +831,7 @@ impl AppShell {
             return;
         }
         let Some(root) = self.workspace_root() else {
-            self.last_error = Some("Open a folder to search".to_string());
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderToSearch).to_string());
             return;
         };
         self.search_searching = true;
@@ -846,7 +875,12 @@ impl AppShell {
                     }
                     Err(err) => {
                         this.search_results.clear();
-                        this.last_error = Some(format!("Search failed: {err}"));
+                        let error_text = err.to_string();
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::SearchFailed,
+                            &[&error_text],
+                        ));
                     }
                 }
                 cx.notify();
@@ -874,7 +908,7 @@ impl AppShell {
         }
         if self.workspace.is_none() {
             self.last_error = None;
-            self.status_message = Some("Open a folder to search".to_string());
+            self.status_message = Some(tr(self.language, TextKey::OpenFolderToSearch).to_string());
             cx.notify();
             return;
         }
@@ -952,7 +986,8 @@ impl AppShell {
     }
 
     fn recompute_palette_items(&mut self) {
-        let items = palette::filter_palette(&self.palette_query, &self.palette_files);
+        let items =
+            palette::filter_palette(self.language, &self.palette_query, &self.palette_files);
         self.palette_items = items.into_iter().take(MAX_PALETTE_ITEMS).collect();
         if self.palette_selected >= self.palette_items.len() {
             self.palette_selected = 0;
@@ -977,12 +1012,21 @@ impl AppShell {
                 }
                 PaletteAction::TogglePreview => {
                     self.preview_visible = !self.preview_visible;
-                    self.status_message = Some(if self.preview_visible {
-                        "Preview pane shown".to_string()
-                    } else {
-                        "Preview pane hidden".to_string()
-                    });
+                    self.status_message = Some(
+                        tr(
+                            self.language,
+                            if self.preview_visible {
+                                TextKey::PreviewShown
+                            } else {
+                                TextKey::PreviewHidden
+                            },
+                        )
+                        .to_string(),
+                    );
                     cx.notify();
+                }
+                PaletteAction::SetLanguage(language) => {
+                    self.set_language(language, cx);
                 }
             },
         }
@@ -1110,10 +1154,11 @@ impl AppShell {
             let count = targets.len();
             self.force_close_tab_paths(&targets, window, cx);
             self.last_error = None;
+            let count_text = count.to_string();
             self.status_message = Some(if count == 1 {
-                "Closed 1 tab".to_string()
+                tr(self.language, TextKey::ClosedOne).to_string()
             } else {
-                format!("Closed {count} tabs")
+                tr_args(self.language, TextKey::ClosedMany, &[&count_text])
             });
             cx.notify();
         }
@@ -1132,7 +1177,7 @@ impl AppShell {
             return;
         }
         let target = ContextTarget::Tab { path };
-        let items = context_menu::items_for_target(&target);
+        let items = context_menu::items_for_target(self.language, &target);
         self.context_menu = Some(ContextMenuState {
             position,
             items,
@@ -1161,6 +1206,7 @@ impl AppShell {
             return;
         };
         let items = context_menu::editor_menu_items(
+            self.language,
             tab.kind == FileKind::Markdown,
             editor.read(cx).is_read_only(),
         );
@@ -1215,12 +1261,53 @@ impl AppShell {
         }
 
         if let Err(err) = self.config.save() {
-            self.last_error = Some(format!("Could not save config: {err}"));
+            self.last_error = Some(tr_args(
+                self.language,
+                TextKey::CouldNotSaveConfig,
+                &[&err.to_string()],
+            ));
         } else {
             self.last_error = None;
-            self.status_message = Some(format!("Theme: {}", self.theme_kind.display_name()));
+            self.status_message = Some(tr_args(
+                self.language,
+                TextKey::StatusTheme,
+                &[self.theme_kind.display_name(self.language)],
+            ));
         }
         cx.notify();
+    }
+
+    fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        self.config.language = language;
+        self.context_menu = None;
+        self.discard_palette();
+        self.tree
+            .update(cx, |tree, cx| tree.set_language(language, cx));
+        self.preview
+            .update(cx, |preview, cx| preview.set_language(language, cx));
+        self.pdf_view
+            .update(cx, |pdf_view, cx| pdf_view.set_language(language, cx));
+        self.last_error = None;
+        self.pdf_error = None;
+        self.status_message = Some(tr_args(
+            language,
+            TextKey::StatusLanguage,
+            &[language.display_name()],
+        ));
+        if let Err(err) = self.config.save() {
+            self.last_error = Some(tr_args(
+                language,
+                TextKey::CouldNotSaveConfig,
+                &[&err.to_string()],
+            ));
+        }
+        cx.notify();
+    }
+
+    fn on_language_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.language.next();
+        self.set_language(next, cx);
     }
 
     fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1236,7 +1323,11 @@ impl AppShell {
                 Ok(Ok(paths)) => paths.and_then(|paths| paths.into_iter().next()),
                 Ok(Err(err)) => {
                     this.update(cx, |this, cx| {
-                        this.last_error = Some(format!("Could not open folder picker: {err}"));
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::CouldNotOpenFolderPicker,
+                            &[&err.to_string()],
+                        ));
                         cx.notify();
                     })
                     .ok();
@@ -1244,7 +1335,8 @@ impl AppShell {
                 }
                 Err(_) => {
                     this.update(cx, |this, cx| {
-                        this.last_error = Some("Folder picker closed unexpectedly".to_string());
+                        this.last_error =
+                            Some(tr(this.language, TextKey::FolderPickerClosed).to_string());
                         cx.notify();
                     })
                     .ok();
@@ -1280,7 +1372,11 @@ impl AppShell {
             Some(Ok(files)) => self.palette_files = files,
             Some(Err(err)) => {
                 self.palette_files.clear();
-                self.last_error = Some(format!("Could not list files: {err}"));
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotListFiles,
+                    &[&err.to_string()],
+                ));
             }
             None => self.palette_files.clear(),
         }
@@ -1302,7 +1398,7 @@ impl AppShell {
 
     fn start_new_file_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.is_none() {
-            self.status_message = Some("Open a folder first".to_string());
+            self.status_message = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
             self.last_error = None;
             cx.notify();
             return;
@@ -1311,37 +1407,9 @@ impl AppShell {
         self.open_text_modal(Modal::NewFile { dir }, "", window, cx);
     }
 
-    fn start_new_folder_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.is_none() {
-            self.status_message = Some("Open a folder first".to_string());
-            self.last_error = None;
-            cx.notify();
-            return;
-        }
-        let dir = self.target_dir_for_new(cx);
-        self.open_text_modal(Modal::NewFolder { dir }, "", window, cx);
-    }
-
-    fn start_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.tree.read(cx).selected_paths();
-        if selected.len() > 1 {
-            self.last_error = None;
-            self.status_message = Some("Select a single file or folder to rename".to_string());
-            cx.notify();
-            return;
-        }
-        let Some(path) = selected.into_iter().next() else {
-            self.last_error = None;
-            self.status_message = Some("Select a file or folder to rename".to_string());
-            cx.notify();
-            return;
-        };
-        self.start_rename_for(path, window, cx);
-    }
-
     fn start_rename_for(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if path.as_os_str().is_empty() {
-            self.last_error = Some("Cannot rename the workspace root".to_string());
+            self.last_error = Some(tr(self.language, TextKey::CannotRenameRoot).to_string());
             cx.notify();
             return;
         }
@@ -1349,22 +1417,6 @@ impl AppShell {
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         self.open_text_modal(Modal::Rename { path }, &name, window, cx);
-    }
-
-    fn start_delete_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = self.tree.read(cx).selected_paths();
-        if paths.is_empty() {
-            self.last_error = None;
-            self.status_message = Some("Select a file or folder to delete".to_string());
-            cx.notify();
-            return;
-        }
-        if paths.iter().any(|path| path.as_os_str().is_empty()) {
-            self.last_error = Some("Cannot delete the workspace root".to_string());
-            cx.notify();
-            return;
-        }
-        self.open_confirm_modal(Modal::DeleteConfirm { paths }, window, cx);
     }
 
     fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1420,7 +1472,8 @@ impl AppShell {
             }
             ContextAction::NewFile => {
                 if self.workspace.is_none() {
-                    self.status_message = Some("Open a folder first".to_string());
+                    self.status_message =
+                        Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
                     self.last_error = None;
                     cx.notify();
                     return;
@@ -1430,7 +1483,8 @@ impl AppShell {
             }
             ContextAction::NewFolder => {
                 if self.workspace.is_none() {
-                    self.status_message = Some("Open a folder first".to_string());
+                    self.status_message =
+                        Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
                     self.last_error = None;
                     cx.notify();
                     return;
@@ -1454,14 +1508,16 @@ impl AppShell {
             }
             ContextAction::CopyPath => {
                 let path = primary.display().to_string();
-                self.copy_text_to_clipboard(path.clone(), format!("Copied path: {path}"), cx);
+                let status = tr_args(self.language, TextKey::CopiedPath, &[&path]);
+                self.copy_text_to_clipboard(path, status, cx);
             }
             ContextAction::CopyName => {
                 let name = primary.file_name().map_or_else(
                     || primary.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                self.copy_text_to_clipboard(name.clone(), format!("Copied name: {name}"), cx);
+                let status = tr_args(self.language, TextKey::CopiedName, &[&name]);
+                self.copy_text_to_clipboard(name, status, cx);
             }
             ContextAction::CopyPaths => {
                 let text = selection
@@ -1469,13 +1525,14 @@ impl AppShell {
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let count = selection.len();
-                self.copy_text_to_clipboard(text, format!("Copied {count} paths"), cx);
+                let count = selection.len().to_string();
+                let status = tr_args(self.language, TextKey::CopiedPaths, &[&count]);
+                self.copy_text_to_clipboard(text, status, cx);
             }
             ContextAction::Refresh => {
                 self.refresh_tree(cx);
                 self.last_error = None;
-                self.status_message = Some("Refreshed".to_string());
+                self.status_message = Some(tr(self.language, TextKey::Refreshed).to_string());
                 cx.notify();
             }
             ContextAction::Reveal => {
@@ -1522,18 +1579,16 @@ impl AppShell {
             }
             ContextAction::CopyPath => {
                 let path_text = path.display().to_string();
-                self.copy_text_to_clipboard(
-                    path_text.clone(),
-                    format!("Copied path: {path_text}"),
-                    cx,
-                );
+                let status = tr_args(self.language, TextKey::CopiedPath, &[&path_text]);
+                self.copy_text_to_clipboard(path_text, status, cx);
             }
             ContextAction::CopyName => {
                 let name = path.file_name().map_or_else(
                     || path.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                self.copy_text_to_clipboard(name.clone(), format!("Copied name: {name}"), cx);
+                let status = tr_args(self.language, TextKey::CopiedName, &[&name]);
+                self.copy_text_to_clipboard(name, status, cx);
             }
             _ => {}
         }
@@ -1586,7 +1641,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         if self.workspace.is_none() {
-            self.status_message = Some("Open a folder first".to_string());
+            self.status_message = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
             self.last_error = None;
             cx.notify();
             return;
@@ -1605,8 +1660,13 @@ impl AppShell {
                     }
                     Err(err) => {
                         if first_error.is_none() {
-                            first_error =
-                                Some(format!("Could not duplicate {}: {err}", path.display()));
+                            let path_text = path.display().to_string();
+                            let error_text = err.to_string();
+                            first_error = Some(tr_args(
+                                self.language,
+                                TextKey::CouldNotDuplicate,
+                                &[&path_text, &error_text],
+                            ));
                         }
                     }
                 }
@@ -1618,8 +1678,14 @@ impl AppShell {
             self.tree
                 .update(cx, |tree, cx| tree.set_selected(selected, cx));
             self.status_message = Some(match created.as_slice() {
-                [only] => format!("Duplicated as {}", only.display()),
-                _ => format!("Duplicated {} items", created.len()),
+                [only] => {
+                    let path_text = only.display().to_string();
+                    tr_args(self.language, TextKey::DuplicatedAs, &[&path_text])
+                }
+                _ => {
+                    let count = created.len().to_string();
+                    tr_args(self.language, TextKey::DuplicatedNItems, &[&count])
+                }
             });
         }
         if let Some(err) = first_error {
@@ -1639,7 +1705,7 @@ impl AppShell {
 
     fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(root) = self.workspace_root() else {
-            self.last_error = Some("Open a folder first".to_string());
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
             cx.notify();
             return;
         };
@@ -1655,17 +1721,27 @@ impl AppShell {
         let command =
             context_menu::reveal_command(&directory, context_menu::current_reveal_platform());
         let Some((program, args)) = command.split_first() else {
-            self.last_error = Some("Could not build reveal command".to_string());
+            self.last_error = Some(tr(self.language, TextKey::CouldNotBuildReveal).to_string());
             cx.notify();
             return;
         };
+        let directory_text = directory.display().to_string();
         match Command::new(program).args(args).spawn() {
             Ok(_) => {
                 self.last_error = None;
-                self.status_message = Some(format!("Revealed {}", directory.display()));
+                self.status_message = Some(tr_args(
+                    self.language,
+                    TextKey::Revealed,
+                    &[&directory_text],
+                ));
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not reveal {}: {err}", directory.display()));
+                let error_text = err.to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotReveal,
+                    &[&directory_text, &error_text],
+                ));
             }
         }
         cx.notify();
@@ -1719,7 +1795,7 @@ impl AppShell {
         };
         let name = self.prompt_value(cx).unwrap_or_default().trim().to_string();
         if name.is_empty() {
-            self.last_error = Some("Name cannot be empty".to_string());
+            self.last_error = Some(tr(self.language, TextKey::NameCannotBeEmpty).to_string());
             cx.notify();
             return;
         }
@@ -1749,11 +1825,16 @@ impl AppShell {
                 self.last_error = None;
                 self.refresh_tree(cx);
                 self.open_file(new_path, window, cx);
-                self.status_message = Some(format!("Created {name}"));
+                self.status_message = Some(tr_args(self.language, TextKey::Created, &[&name]));
                 cx.notify();
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not create {name}: {err}"));
+                let error_text = err.to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotCreate,
+                    &[&name, &error_text],
+                ));
                 cx.notify();
             }
         }
@@ -1778,11 +1859,17 @@ impl AppShell {
                     .update(cx, |tree, cx| tree.set_selected(Some(selected), cx));
                 self.update_preview_for_active_tab(cx);
                 self.restore_focus(window, cx);
-                self.status_message = Some(format!("Created folder {name}"));
+                self.status_message =
+                    Some(tr_args(self.language, TextKey::CreatedFolder, &[&name]));
                 cx.notify();
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not create folder {name}: {err}"));
+                let error_text = err.to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotCreateFolder,
+                    &[&name, &error_text],
+                ));
                 cx.notify();
             }
         }
@@ -1814,11 +1901,18 @@ impl AppShell {
                     .update(cx, |tree, cx| tree.set_selected(Some(selected), cx));
                 self.update_preview_for_active_tab(cx);
                 self.restore_focus(window, cx);
-                self.status_message = Some(format!("Renamed to {new_name}"));
+                self.status_message =
+                    Some(tr_args(self.language, TextKey::RenamedTo, &[&new_name]));
                 cx.notify();
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not rename {}: {err}", old_path.display()));
+                let path_text = old_path.display().to_string();
+                let error_text = err.to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotRename,
+                    &[&path_text, &error_text],
+                ));
                 cx.notify();
             }
         }
@@ -1832,7 +1926,7 @@ impl AppShell {
             return;
         }
         if paths.iter().any(|path| path.as_os_str().is_empty()) {
-            self.last_error = Some("Cannot delete the workspace root".to_string());
+            self.last_error = Some(tr(self.language, TextKey::CannotDeleteRoot).to_string());
             cx.notify();
             return;
         }
@@ -1847,7 +1941,13 @@ impl AppShell {
                     last_deleted = Some(path.clone());
                 }
                 Err(err) => {
-                    errors.push(format!("Could not delete {}: {err}", path.display()));
+                    let path_text = path.display().to_string();
+                    let error_text = err.to_string();
+                    errors.push(tr_args(
+                        self.language,
+                        TextKey::CouldNotDelete,
+                        &[&path_text, &error_text],
+                    ));
                 }
             }
         }
@@ -1860,11 +1960,15 @@ impl AppShell {
             self.restore_focus(window, cx);
             self.status_message = Some(if deleted == 1 {
                 last_deleted.map_or_else(
-                    || "Deleted 1 item".to_string(),
-                    |path| format!("Deleted {}", path.display()),
+                    || tr(self.language, TextKey::DeletedOneItem).to_string(),
+                    |path| {
+                        let path_text = path.display().to_string();
+                        tr_args(self.language, TextKey::DeletedItem, &[&path_text])
+                    },
                 )
             } else {
-                format!("Deleted {deleted} items")
+                let count = deleted.to_string();
+                tr_args(self.language, TextKey::DeletedNItems, &[&count])
             });
         }
         if errors.is_empty() {
@@ -1938,45 +2042,58 @@ impl AppShell {
     fn workspace_create_file(&self, path: &Path) -> Result<(), CoreError> {
         match self.workspace.as_ref() {
             Some(workspace) => workspace.create_file(path),
-            None => Err(CoreError::NotFound("no folder is open".to_string())),
+            None => Err(CoreError::NotFound(
+                tr(self.language, TextKey::NoFolderIsOpen).to_string(),
+            )),
         }
     }
 
     fn workspace_create_dir(&self, path: &Path) -> Result<(), CoreError> {
         match self.workspace.as_ref() {
             Some(workspace) => workspace.create_dir(path),
-            None => Err(CoreError::NotFound("no folder is open".to_string())),
+            None => Err(CoreError::NotFound(
+                tr(self.language, TextKey::NoFolderIsOpen).to_string(),
+            )),
         }
     }
 
     fn workspace_rename(&self, from: &Path, to: &Path) -> Result<(), CoreError> {
         match self.workspace.as_ref() {
             Some(workspace) => workspace.rename(from, to),
-            None => Err(CoreError::NotFound("no folder is open".to_string())),
+            None => Err(CoreError::NotFound(
+                tr(self.language, TextKey::NoFolderIsOpen).to_string(),
+            )),
         }
     }
 
     fn workspace_delete(&self, path: &Path) -> Result<(), CoreError> {
         match self.workspace.as_ref() {
             Some(workspace) => workspace.delete(path),
-            None => Err(CoreError::NotFound("no folder is open".to_string())),
+            None => Err(CoreError::NotFound(
+                tr(self.language, TextKey::NoFolderIsOpen).to_string(),
+            )),
         }
     }
 
     fn save_tab(&mut self, path: &Path, cx: &App) -> Result<(), String> {
         let Some(editor) = self.editors.get(path) else {
-            return Err("this file is not editable".to_string());
+            return Err(tr(self.language, TextKey::CannotEdit).to_string());
         };
         if editor.read(cx).is_read_only() {
-            return Err("File is read-only".to_string());
+            return Err(tr(self.language, TextKey::FileIsReadOnly).to_string());
         }
         let content = editor.read(cx).content().to_string();
         {
             let Some(workspace) = self.workspace.as_ref() else {
-                return Err("no folder is open".to_string());
+                return Err(tr(self.language, TextKey::NoFolderIsOpen).to_string());
             };
             if !save_target_exists(workspace.root(), path) {
-                return Err(format!("File no longer exists: {}", path.display()));
+                let path_text = path.display().to_string();
+                return Err(tr_args(
+                    self.language,
+                    TextKey::FileNoLongerExists,
+                    &[&path_text],
+                ));
             }
             workspace
                 .write(path, &content)
@@ -2002,14 +2119,21 @@ impl AppShell {
                 if let Some(index) = index {
                     let name = display_name(&path);
                     self.close_tab_at(index, window, cx);
-                    self.status_message = Some(format!("Saved {name}"));
+                    self.status_message =
+                        Some(tr_args(self.language, TextKey::SavedFile, &[&name]));
                 } else {
                     self.restore_focus(window, cx);
                 }
                 cx.notify();
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not save {}: {err}", path.display()));
+                let path_text = path.display().to_string();
+                let error_text = err.to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotSave,
+                    &[&path_text, &error_text],
+                ));
                 cx.notify();
             }
         }
@@ -2025,7 +2149,12 @@ impl AppShell {
         self.last_error = None;
         if let Some(index) = index {
             self.close_tab_at(index, window, cx);
-            self.status_message = Some(format!("Closed {} without saving", display_name(&path)));
+            let name = display_name(&path);
+            self.status_message = Some(tr_args(
+                self.language,
+                TextKey::ClosedWithoutSaving,
+                &[&name],
+            ));
         } else {
             self.restore_focus(window, cx);
         }
@@ -2044,7 +2173,12 @@ impl AppShell {
             .collect();
         for path in dirty_paths {
             if let Err(err) = self.save_tab(&path, cx) {
-                self.last_error = Some(format!("Could not save {}: {err}", path.display()));
+                let path_text = path.display().to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotSave,
+                    &[&path_text, &err],
+                ));
                 cx.notify();
                 return;
             }
@@ -2054,10 +2188,11 @@ impl AppShell {
         self.last_error = None;
         let count = paths.len();
         self.force_close_tab_paths(&paths, window, cx);
+        let count_text = count.to_string();
         self.status_message = Some(if count == 1 {
-            "Saved and closed 1 tab".to_string()
+            tr(self.language, TextKey::SavedAndClosedOne).to_string()
         } else {
-            format!("Saved and closed {count} tabs")
+            tr_args(self.language, TextKey::SavedAndClosedMany, &[&count_text])
         });
         cx.notify();
     }
@@ -2071,10 +2206,15 @@ impl AppShell {
         self.last_error = None;
         let count = paths.len();
         self.force_close_tab_paths(&paths, window, cx);
+        let count_text = count.to_string();
         self.status_message = Some(if count == 1 {
-            "Closed 1 tab without saving".to_string()
+            tr(self.language, TextKey::ClosedOneWithoutSaving).to_string()
         } else {
-            format!("Closed {count} tabs without saving")
+            tr_args(
+                self.language,
+                TextKey::ClosedManyWithoutSaving,
+                &[&count_text],
+            )
         });
         cx.notify();
     }
@@ -2088,7 +2228,12 @@ impl AppShell {
             .collect();
         for path in dirty_paths {
             if let Err(err) = self.save_tab(&path, cx) {
-                self.last_error = Some(format!("Could not save {}: {err}", path.display()));
+                let path_text = path.display().to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotSave,
+                    &[&path_text, &err],
+                ));
                 cx.notify();
                 return;
             }
@@ -2138,13 +2283,14 @@ impl AppShell {
 
     fn on_save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.active_path() else {
-            self.status_message = Some("No file is open".to_string());
+            self.status_message = Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
             self.last_error = None;
             cx.notify();
             return;
         };
         if !self.editors.contains_key(&path) {
-            self.status_message = Some(format!("{} cannot be edited", display_name(&path)));
+            let name = display_name(&path);
+            self.status_message = Some(tr_args(self.language, TextKey::CannotEdit, &[&name]));
             self.last_error = None;
             cx.notify();
             return;
@@ -2152,10 +2298,16 @@ impl AppShell {
         match self.save_tab(&path, cx) {
             Ok(()) => {
                 self.last_error = None;
-                self.status_message = Some(format!("Saved {}", display_name(&path)));
+                let name = display_name(&path);
+                self.status_message = Some(tr_args(self.language, TextKey::SavedFile, &[&name]));
             }
             Err(err) => {
-                self.last_error = Some(format!("Could not save {}: {err}", path.display()));
+                let path_text = path.display().to_string();
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotSave,
+                    &[&path_text, &err],
+                ));
             }
         }
         cx.notify();
@@ -2209,11 +2361,17 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.preview_visible = !self.preview_visible;
-        self.status_message = Some(if self.preview_visible {
-            "Preview pane shown".to_string()
-        } else {
-            "Preview pane hidden".to_string()
-        });
+        self.status_message = Some(
+            tr(
+                self.language,
+                if self.preview_visible {
+                    TextKey::PreviewShown
+                } else {
+                    TextKey::PreviewHidden
+                },
+            )
+            .to_string(),
+        );
         cx.notify();
     }
 
@@ -2304,7 +2462,7 @@ impl AppShell {
             }
         } else {
             self.last_error = None;
-            self.status_message = Some("Open a folder to browse files".to_string());
+            self.status_message = Some(tr(self.language, TextKey::OpenFolderToBrowse).to_string());
         }
         cx.notify();
     }
@@ -2324,22 +2482,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.open_folder_dialog(window, cx);
-    }
-
-    fn on_new_file_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_new_file_prompt(window, cx);
-    }
-
-    fn on_new_folder_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_new_folder_prompt(window, cx);
-    }
-
-    fn on_rename_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_rename_prompt(window, cx);
-    }
-
-    fn on_delete_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_delete_confirm(window, cx);
     }
 
     fn begin_drag(
@@ -2399,7 +2541,11 @@ impl AppShell {
             self.config.sidebar_width = self.sidebar_width;
             self.config.preview_ratio = self.preview_ratio;
             if let Err(err) = self.config.save() {
-                self.last_error = Some(format!("Could not save config: {err}"));
+                self.last_error = Some(tr_args(
+                    self.language,
+                    TextKey::CouldNotSaveConfig,
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -2494,7 +2640,11 @@ impl AppShell {
         cx.notify();
     }
 
-    fn render_format_toolbar(theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_format_toolbar(
+        theme: Theme,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         div()
             .id("format-toolbar")
             .h(px(32.0))
@@ -2511,28 +2661,28 @@ impl AppShell {
             .overflow_x_scroll()
             .child(format_button(
                 "fmt-bold",
-                "B",
+                tr(language, TextKey::ToolbarBold),
                 FormatAction::Bold,
                 theme,
                 cx,
             ))
             .child(format_button(
                 "fmt-italic",
-                "I",
+                tr(language, TextKey::ToolbarItalic),
                 FormatAction::Italic,
                 theme,
                 cx,
             ))
             .child(format_button(
                 "fmt-strike",
-                "S",
+                tr(language, TextKey::ToolbarStrikethrough),
                 FormatAction::Strikethrough,
                 theme,
                 cx,
             ))
             .child(format_button(
                 "fmt-inline-code",
-                "`code`",
+                tr(language, TextKey::ToolbarInlineCode),
                 FormatAction::InlineCode,
                 theme,
                 cx,
@@ -2595,7 +2745,7 @@ impl AppShell {
             ))
             .child(format_button(
                 "fmt-link",
-                "Link",
+                tr(language, TextKey::FormatLink),
                 FormatAction::Link,
                 theme,
                 cx,
@@ -2604,7 +2754,12 @@ impl AppShell {
 
     fn render_search_sidebar(&self, theme: Theme, width: f32, cx: &mut Context<Self>) -> Div {
         let query = self.search_query.trim().to_string();
-        let summary = search_summary(&query, self.search_searching, self.search_results.len());
+        let summary = search_summary(
+            self.language,
+            &query,
+            self.search_searching,
+            self.search_results.len(),
+        );
         let rows = self.search_results.iter().enumerate().map(|(index, hit)| {
             let path = hit.path.clone();
             let line = hit.line;
@@ -2668,7 +2823,7 @@ impl AppShell {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted_text)
-                    .child("Search"),
+                    .child(tr(self.language, TextKey::Search)),
             )
             .child(
                 div()
@@ -2703,8 +2858,8 @@ impl AppShell {
         let rows = self.palette_items.iter().enumerate().map(|(index, item)| {
             let selected = index == self.palette_selected;
             let item_for_click = item.clone();
-            let title = item.title();
-            let detail = item.detail();
+            let title = item.title(self.language);
+            let detail = item.detail(self.language);
             let row_bg = if selected {
                 theme.selection
             } else {
@@ -2750,7 +2905,7 @@ impl AppShell {
                     .py_4()
                     .text_sm()
                     .text_color(theme.muted_text)
-                    .child("No matches"),
+                    .child(tr(self.language, TextKey::NoMatches)),
             )
         } else {
             results_base.children(rows)
@@ -2774,7 +2929,7 @@ impl AppShell {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_text)
-                    .child("Go to file or run a command"),
+                    .child(tr(self.language, TextKey::PaletteGoTo)),
             )
             .child(
                 div()
@@ -2788,6 +2943,7 @@ impl AppShell {
         Some(
             div()
                 .id("palette-backdrop")
+                .occlude()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
@@ -2858,6 +3014,7 @@ impl AppShell {
         let card = div()
             .id("context-menu")
             .key_context("ContextMenu")
+            .occlude()
             .absolute()
             .left(position.x)
             .top(position.y)
@@ -2877,6 +3034,7 @@ impl AppShell {
         Some(
             div()
                 .id("context-menu-overlay")
+                .occlude()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
@@ -2907,43 +3065,54 @@ impl AppShell {
 
     fn render_modal(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let modal = self.modal.as_ref()?;
+        let language = self.language;
         let (title, message) = match modal {
             Modal::NewFile { dir } => (
-                "New File".to_string(),
+                tr(language, TextKey::NewFile).to_string(),
                 if dir.as_os_str().is_empty() {
-                    "Create a new file in the workspace root.".to_string()
+                    tr(language, TextKey::NewFileRootMsg).to_string()
                 } else {
-                    format!("Create a new file in {}.", dir.display())
+                    tr_args(
+                        language,
+                        TextKey::NewFileInMsg,
+                        &[&dir.display().to_string()],
+                    )
                 },
             ),
             Modal::NewFolder { dir } => (
-                "New Folder".to_string(),
+                tr(language, TextKey::NewFolder).to_string(),
                 if dir.as_os_str().is_empty() {
-                    "Create a new folder in the workspace root.".to_string()
+                    tr(language, TextKey::NewFolderRootMsg).to_string()
                 } else {
-                    format!("Create a new folder in {}.", dir.display())
+                    tr_args(
+                        language,
+                        TextKey::NewFolderInMsg,
+                        &[&dir.display().to_string()],
+                    )
                 },
             ),
             Modal::Rename { path } => (
-                "Rename".to_string(),
-                format!("Rename \"{}\".", path.display()),
+                tr(language, TextKey::Rename).to_string(),
+                tr_args(language, TextKey::RenameMsg, &[&path.display().to_string()]),
             ),
             Modal::DeleteConfirm { paths } => {
                 let message = match paths.as_slice() {
-                    [path] => format!("Delete \"{}\"? This cannot be undone.", path.display()),
-                    _ => format!(
-                        "Delete {} selected items? This cannot be undone.",
-                        paths.len()
+                    [path] => tr_args(
+                        language,
+                        TextKey::DeleteItemConfirm,
+                        &[&path.display().to_string()],
+                    ),
+                    _ => tr_args(
+                        language,
+                        TextKey::DeleteNSelectedConfirm,
+                        &[&paths.len().to_string()],
                     ),
                 };
-                ("Delete".to_string(), message)
+                (tr(language, TextKey::Delete).to_string(), message)
             }
             Modal::UnsavedCloseTab { path } => (
-                "Unsaved Changes".to_string(),
-                format!(
-                    "\"{}\" has unsaved changes. Save before closing?",
-                    display_name(path)
-                ),
+                tr(language, TextKey::UnsavedChangesTitle).to_string(),
+                tr_args(language, TextKey::UnsavedCloseMsg, &[&display_name(path)]),
             ),
             Modal::UnsavedBulkClose { paths } => {
                 let dirty = self
@@ -2952,15 +3121,18 @@ impl AppShell {
                     .filter(|tab| paths.contains(&tab.path) && tab.dirty)
                     .count();
                 let message = if dirty == 1 {
-                    "1 tab has unsaved changes. Save all before closing?".to_string()
+                    tr(language, TextKey::UnsavedBulkOneMsg).to_string()
                 } else {
-                    format!("{dirty} tabs have unsaved changes. Save all before closing?")
+                    tr_args(language, TextKey::UnsavedBulkManyMsg, &[&dirty.to_string()])
                 };
-                ("Unsaved Changes".to_string(), message)
+                (
+                    tr(language, TextKey::UnsavedChangesTitle).to_string(),
+                    message,
+                )
             }
             Modal::UnsavedQuit => (
-                "Unsaved Changes".to_string(),
-                "You have unsaved changes. Save all changes before quitting?".to_string(),
+                tr(language, TextKey::UnsavedChangesTitle).to_string(),
+                tr(language, TextKey::UnsavedQuitMsg).to_string(),
             ),
         };
 
@@ -3007,7 +3179,7 @@ impl AppShell {
                 .gap_2()
                 .child(dialog_button(
                     "modal-cancel",
-                    "Cancel",
+                    tr(language, TextKey::Cancel),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3016,9 +3188,9 @@ impl AppShell {
                 .child(dialog_button(
                     "modal-confirm",
                     if matches!(modal, Modal::Rename { .. }) {
-                        "Rename"
+                        tr(language, TextKey::Rename)
                     } else {
-                        "Create"
+                        tr(language, TextKey::Create)
                     },
                     theme.accent,
                     theme.accent_hover,
@@ -3032,7 +3204,7 @@ impl AppShell {
                 .gap_2()
                 .child(dialog_button(
                     "modal-cancel",
-                    "Cancel",
+                    tr(language, TextKey::Cancel),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3040,7 +3212,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-delete",
-                    "Delete",
+                    tr(language, TextKey::Delete),
                     theme.danger,
                     theme.danger.opacity(0.85),
                     theme.accent_text,
@@ -3053,7 +3225,7 @@ impl AppShell {
                 .gap_2()
                 .child(dialog_button(
                     "modal-cancel",
-                    "Cancel",
+                    tr(language, TextKey::Cancel),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3061,7 +3233,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-discard",
-                    "Don't Save",
+                    tr(language, TextKey::DontSave),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3069,7 +3241,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-save",
-                    "Save",
+                    tr(language, TextKey::Save),
                     theme.accent,
                     theme.accent_hover,
                     theme.accent_text,
@@ -3082,7 +3254,7 @@ impl AppShell {
                 .gap_2()
                 .child(dialog_button(
                     "modal-cancel",
-                    "Cancel",
+                    tr(language, TextKey::Cancel),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3090,7 +3262,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-discard",
-                    "Discard All",
+                    tr(language, TextKey::DiscardAll),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3098,7 +3270,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-save",
-                    "Save All",
+                    tr(language, TextKey::SaveAll),
                     theme.accent,
                     theme.accent_hover,
                     theme.accent_text,
@@ -3111,7 +3283,7 @@ impl AppShell {
                 .gap_2()
                 .child(dialog_button(
                     "modal-cancel",
-                    "Cancel",
+                    tr(language, TextKey::Cancel),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3119,7 +3291,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-discard",
-                    "Discard All",
+                    tr(language, TextKey::DiscardAll),
                     secondary_bg,
                     secondary_hover,
                     secondary_text,
@@ -3127,7 +3299,7 @@ impl AppShell {
                 ))
                 .child(dialog_button(
                     "modal-save",
-                    "Save All",
+                    tr(language, TextKey::SaveAll),
                     theme.accent,
                     theme.accent_hover,
                     theme.accent_text,
@@ -3139,6 +3311,7 @@ impl AppShell {
         Some(
             div()
                 .id("modal-backdrop")
+                .occlude()
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
@@ -3237,22 +3410,21 @@ fn format_button(
         }))
 }
 
-fn open_error_message(path: &Path, err: &CoreError) -> String {
+fn open_error_message(language: Language, path: &Path, err: &CoreError) -> String {
+    let path_text = path.display().to_string();
     match err {
-        CoreError::BinaryFile(_) => {
-            format!("{} is not a text file (binary data)", path.display())
-        }
-        CoreError::TooLarge(_) => {
-            format!("{} is too large to open (limit 2 MB)", path.display())
-        }
-        CoreError::NotFound(_) => format!("File no longer exists: {}", path.display()),
+        CoreError::BinaryFile(_) => tr_args(language, TextKey::FileNotText, &[&path_text]),
+        CoreError::TooLarge(_) => tr_args(language, TextKey::FileTooLarge, &[&path_text]),
+        CoreError::NotFound(_) => tr_args(language, TextKey::FileNoLongerExists, &[&path_text]),
         CoreError::OutsideWorkspace(_) => {
-            format!("{} is outside the workspace", path.display())
+            tr_args(language, TextKey::FileOutsideWorkspace, &[&path_text])
         }
-        CoreError::PdfToolMissing(tool) => {
-            format!("PDF preview requires {tool} (poppler-utils). Install it to view PDFs.")
-        }
-        _ => format!("Could not open {}: {err}", path.display()),
+        CoreError::PdfToolMissing(tool) => tr_args(language, TextKey::PdfPreviewRequires, &[tool]),
+        _ => tr_args(
+            language,
+            TextKey::CouldNotOpen,
+            &[&path_text, &err.to_string()],
+        ),
     }
 }
 
@@ -3271,31 +3443,12 @@ fn tab_title(tab: &Tab) -> String {
     display_name(&tab.path)
 }
 
-fn placeholder_note(kind: FileKind) -> &'static str {
+fn placeholder_note(kind: FileKind, language: Language) -> &'static str {
     match kind {
-        FileKind::Markdown | FileKind::Plain => "Editor unavailable.",
-        FileKind::Html => "HTML preview unavailable.",
-        FileKind::Pdf => "PDF preview unavailable.",
+        FileKind::Markdown | FileKind::Plain => tr(language, TextKey::PlaceholderEditorUnavailable),
+        FileKind::Html => tr(language, TextKey::PlaceholderHtmlUnavailable),
+        FileKind::Pdf => tr(language, TextKey::PlaceholderPdfUnavailable),
     }
-}
-
-fn sidebar_button(
-    id: &'static str,
-    label: &'static str,
-    theme: Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_1()
-        .py_1()
-        .rounded_sm()
-        .cursor_pointer()
-        .text_xs()
-        .text_color(theme.muted_text)
-        .hover(move |style| style.bg(theme.hover_bg))
-        .child(label)
-        .on_click(on_click)
 }
 
 fn dialog_button(
@@ -3417,6 +3570,24 @@ impl Render for AppShell {
                     .hover(move |style| style.bg(theme.hover_bg))
                     .child("◐")
                     .on_click(cx.listener(Self::on_theme_click)),
+            )
+            .child(
+                div()
+                    .id("activity-language")
+                    .w_full()
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_text)
+                    .hover(move |style| style.bg(theme.hover_bg))
+                    .child(SharedString::from(
+                        self.language.code().to_ascii_uppercase(),
+                    ))
+                    .on_click(cx.listener(Self::on_language_click)),
             );
 
         let sidebar = if let (Some(root), true) = (&workspace_root, self.sidebar_visible) {
@@ -3446,41 +3617,6 @@ impl Render for AppShell {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_text)
                                     .child(folder_name),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2()
-                                    .py_1()
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .child(sidebar_button(
-                                        "sidebar-new-file",
-                                        "New File",
-                                        theme,
-                                        cx.listener(Self::on_new_file_click),
-                                    ))
-                                    .child(sidebar_button(
-                                        "sidebar-new-folder",
-                                        "New Folder",
-                                        theme,
-                                        cx.listener(Self::on_new_folder_click),
-                                    ))
-                                    .child(sidebar_button(
-                                        "sidebar-rename",
-                                        "Rename",
-                                        theme,
-                                        cx.listener(Self::on_rename_click),
-                                    ))
-                                    .child(sidebar_button(
-                                        "sidebar-delete",
-                                        "Delete",
-                                        theme,
-                                        cx.listener(Self::on_delete_click),
-                                    )),
                             )
                             .child(div().flex_1().min_h(px(0.0)).child(self.tree.clone())),
                     )
@@ -3603,7 +3739,7 @@ impl Render for AppShell {
                 } else if let Some(editor) = self.editors.get(&tab.path) {
                     let editor = editor.clone();
                     let format_toolbar = if tab.kind == FileKind::Markdown {
-                        Some(Self::render_format_toolbar(theme, cx))
+                        Some(Self::render_format_toolbar(theme, self.language, cx))
                     } else {
                         None
                     };
@@ -3664,13 +3800,13 @@ impl Render for AppShell {
                         .child(div().text_sm().text_color(theme.muted_text).child(format!(
                             "{} · {}",
                             tab.path.display(),
-                            tab.kind.label()
+                            tab.kind.label(self.language)
                         )))
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(theme.text)
-                                .child(placeholder_note(tab.kind)),
+                                .child(placeholder_note(tab.kind, self.language)),
                         )
                 }
             } else {
@@ -3679,7 +3815,7 @@ impl Render for AppShell {
                     .items_center()
                     .justify_center()
                     .text_color(theme.muted_text)
-                    .child("No file open — choose a file from the sidebar.")
+                    .child(tr(self.language, TextKey::StatusNoFileOpen))
             }
         } else {
             content_base
@@ -3687,7 +3823,7 @@ impl Render for AppShell {
                 .items_center()
                 .justify_center()
                 .text_color(theme.muted_text)
-                .child("No file open — choose a file from the sidebar.")
+                .child(tr(self.language, TextKey::StatusNoFileOpen))
         };
 
         let welcome = div()
@@ -3705,13 +3841,13 @@ impl Render for AppShell {
                     .text_3xl()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.text)
-                    .child("Notes"),
+                    .child(tr(self.language, TextKey::AppTitle)),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(theme.muted_text)
-                    .child("Open a folder to browse and edit your notes."),
+                    .child(tr(self.language, TextKey::WelcomeTagline)),
             )
             .child(
                 div()
@@ -3725,7 +3861,7 @@ impl Render for AppShell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(move |style| style.bg(theme.accent_hover))
-                    .child("Open Folder")
+                    .child(tr(self.language, TextKey::OpenFolder))
                     .on_click(cx.listener(Self::on_welcome_open_click)),
             );
 
@@ -3771,19 +3907,26 @@ impl Render for AppShell {
             .child(main_column);
 
         let root_label = workspace_root.as_ref().map_or_else(
-            || "No folder open".to_string(),
+            || tr(self.language, TextKey::NoFolderOpen).to_string(),
             |root| root.display().to_string(),
         );
         let active_label = active_tab
             .and_then(|index| self.tabs.get(index))
             .map(|tab| {
-                let mut label = format!("{} ({})", tab.path.display(), tab.kind.label());
+                let mut label =
+                    format!("{} ({})", tab.path.display(), tab.kind.label(self.language));
                 if let Some(editor) = self.editors.get(&tab.path) {
                     let editor = editor.read(cx);
                     let (line, col) = editor.cursor_position();
-                    label.push_str(&format!(" · Ln {line}, Col {col}"));
+                    let line = line.to_string();
+                    let col = col.to_string();
+                    label.push_str(&tr_args(
+                        self.language,
+                        TextKey::StatusCursorSuffix,
+                        &[&line, &col],
+                    ));
                     if editor.is_read_only() {
-                        label.push_str(" · read-only");
+                        label.push_str(tr(self.language, TextKey::StatusReadOnlySuffix));
                     }
                 }
                 if tab.kind == FileKind::Pdf
@@ -3792,7 +3935,7 @@ impl Render for AppShell {
                     label.push_str(&format!(" · {pdf_status}"));
                 }
                 if tab.dirty {
-                    label.push_str(" · modified");
+                    label.push_str(tr(self.language, TextKey::StatusModifiedSuffix));
                 }
                 label
             });
@@ -3803,6 +3946,7 @@ impl Render for AppShell {
         };
         let search_label = if self.sidebar_view == SidebarView::Search && self.sidebar_visible {
             Some(search_summary(
+                self.language,
                 self.search_query.trim(),
                 self.search_searching,
                 self.search_results.len(),
@@ -3810,21 +3954,26 @@ impl Render for AppShell {
         } else {
             None
         };
-        let hints = format!(
-            "{modifier}B {} · {modifier}E {}",
-            if self.sidebar_visible {
-                "Sidebar on"
-            } else {
-                "Sidebar off"
-            },
-            if self.preview_visible {
-                "Preview on"
-            } else {
-                "Preview off"
-            }
+        let sidebar_state = if self.sidebar_visible {
+            tr(self.language, TextKey::SidebarOn)
+        } else {
+            tr(self.language, TextKey::SidebarOff)
+        };
+        let preview_state = if self.preview_visible {
+            tr(self.language, TextKey::PreviewOn)
+        } else {
+            tr(self.language, TextKey::PreviewOff)
+        };
+        let hints = tr_args(
+            self.language,
+            TextKey::StatusHints,
+            &[modifier, sidebar_state, preview_state],
         );
         let message = if let Some(error) = &self.last_error {
-            Some((format!("Error: {error}"), theme.status_error))
+            Some((
+                tr_args(self.language, TextKey::StatusError, &[error]),
+                theme.status_error,
+            ))
         } else {
             self.status_message
                 .as_ref()
@@ -3977,21 +4126,41 @@ mod tests {
     #[test]
     fn open_error_messages_are_user_facing() {
         let path = Path::new("note.bin");
-        let binary = open_error_message(path, &CoreError::BinaryFile("x".to_string()));
+        let binary = open_error_message(
+            Language::English,
+            path,
+            &CoreError::BinaryFile("x".to_string()),
+        );
         assert!(binary.contains("not a text file"));
         assert!(binary.contains("binary"));
 
-        let large = open_error_message(path, &CoreError::TooLarge("x".to_string()));
+        let large = open_error_message(
+            Language::English,
+            path,
+            &CoreError::TooLarge("x".to_string()),
+        );
         assert!(large.contains("too large"));
         assert!(large.contains("2 MB"));
 
-        let missing = open_error_message(path, &CoreError::NotFound("x".to_string()));
+        let missing = open_error_message(
+            Language::English,
+            path,
+            &CoreError::NotFound("x".to_string()),
+        );
         assert!(missing.contains("File no longer exists"));
 
-        let outside = open_error_message(path, &CoreError::OutsideWorkspace("x".to_string()));
+        let outside = open_error_message(
+            Language::English,
+            path,
+            &CoreError::OutsideWorkspace("x".to_string()),
+        );
         assert!(outside.contains("outside the workspace"));
 
-        let pdf = open_error_message(path, &CoreError::PdfToolMissing("pdftoppm".to_string()));
+        let pdf = open_error_message(
+            Language::English,
+            path,
+            &CoreError::PdfToolMissing("pdftoppm".to_string()),
+        );
         assert!(pdf.contains("pdftoppm"));
         assert!(pdf.contains("poppler-utils"));
     }

@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::i18n::{Language, TextKey, tr, tr_args};
+
 pub const SEARCH_DEBOUNCE_MS: u64 = 200;
 
 /// Returns case-insensitive match ranges of `query` inside `text` as UTF-8 byte
@@ -56,17 +58,22 @@ pub fn highlight_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
 }
 
 /// Human-readable state label for the search panel/status bar.
-pub fn search_summary(query: &str, searching: bool, result_count: usize) -> String {
+pub fn search_summary(
+    language: Language,
+    query: &str,
+    searching: bool,
+    result_count: usize,
+) -> String {
     if query.trim().is_empty() {
-        "Type to search".to_string()
+        tr(language, TextKey::SearchTypeToSearch).to_string()
     } else if searching {
-        "Searching…".to_string()
+        tr(language, TextKey::Searching).to_string()
     } else if result_count == 0 {
-        "No results".to_string()
+        tr(language, TextKey::NoResults).to_string()
     } else if result_count == 1 {
-        "1 result".to_string()
+        tr(language, TextKey::OneResult).to_string()
     } else {
-        format!("{result_count} results")
+        tr_args(language, TextKey::NResults, &[&result_count.to_string()])
     }
 }
 
@@ -100,11 +107,37 @@ mod tests {
 
     #[test]
     fn summary_covers_empty_searching_results_states() {
-        assert_eq!(search_summary("", false, 0), "Type to search");
-        assert_eq!(search_summary("   ", false, 0), "Type to search");
-        assert_eq!(search_summary("abc", true, 0), "Searching…");
-        assert_eq!(search_summary("abc", false, 0), "No results");
-        assert_eq!(search_summary("abc", false, 1), "1 result");
-        assert_eq!(search_summary("abc", false, 3), "3 results");
+        assert_eq!(
+            search_summary(Language::English, "", false, 0),
+            "Type to search"
+        );
+        assert_eq!(
+            search_summary(Language::English, "   ", false, 0),
+            "Type to search"
+        );
+        assert_eq!(
+            search_summary(Language::English, "abc", true, 0),
+            "Searching…"
+        );
+        assert_eq!(
+            search_summary(Language::English, "abc", false, 0),
+            "No results"
+        );
+        assert_eq!(
+            search_summary(Language::English, "abc", false, 1),
+            "1 result"
+        );
+        assert_eq!(
+            search_summary(Language::English, "abc", false, 3),
+            "3 results"
+        );
+        assert_eq!(
+            search_summary(Language::Turkish, "abc", false, 3),
+            "3 sonuç"
+        );
+        assert_eq!(
+            search_summary(Language::German, "", false, 0),
+            "Zum Suchen tippen"
+        );
     }
 }

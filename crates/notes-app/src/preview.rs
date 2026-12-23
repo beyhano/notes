@@ -12,6 +12,7 @@ use gpui::{
 };
 use notes_core::{Block, Document, Inline};
 
+use crate::i18n::{Language, TextKey, tr, tr_args};
 use crate::theme::Theme;
 
 pub const PARSE_DEBOUNCE_MS: u64 = 150;
@@ -111,6 +112,7 @@ pub fn is_current_generation(request: u64, current: u64) -> bool {
 
 pub struct Preview {
     theme: Theme,
+    language: Language,
     document: Option<Document>,
     error: Option<String>,
     base_file: PathBuf,
@@ -120,9 +122,10 @@ pub struct Preview {
 impl EventEmitter<PreviewEvent> for Preview {}
 
 impl Preview {
-    pub fn new(theme: Theme, _cx: &mut Context<Self>) -> Self {
+    pub fn new(theme: Theme, language: Language, _cx: &mut Context<Self>) -> Self {
         Self {
             theme,
+            language,
             document: None,
             error: None,
             base_file: PathBuf::new(),
@@ -163,6 +166,11 @@ impl Preview {
         cx.notify();
     }
 
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.document = None;
         self.error = None;
@@ -196,6 +204,7 @@ enum InlineSegment {
 
 struct PreviewRenderer<'a> {
     theme: Theme,
+    language: Language,
     base_file: &'a Path,
     workspace_root: &'a Path,
     entity: WeakEntity<Preview>,
@@ -212,11 +221,11 @@ fn heading_style(level: u8) -> (f32, FontWeight) {
     }
 }
 
-fn fallback_image_box(alt: &str, src: &str, theme: Theme) -> AnyElement {
+fn fallback_image_box(language: Language, alt: &str, src: &str, theme: Theme) -> AnyElement {
     let label = if alt.trim().is_empty() {
-        format!("[image] {src}")
+        tr_args(language, TextKey::PreviewImageFallback, &[src])
     } else {
-        format!("[image: {alt}] {src}")
+        tr_args(language, TextKey::PreviewImageAltFallback, &[alt, src])
     };
     div()
         .flex()
@@ -573,6 +582,7 @@ impl PreviewRenderer<'_> {
     }
 
     fn render_image(&self, alt: &str, src: &str, inline: bool) -> AnyElement {
+        let language = self.language;
         let max_width = if inline { px(320.0) } else { px(640.0) };
         match resolve_image_path(self.base_file, src, self.workspace_root) {
             ImageResolution::Local(path) if path.is_file() => {
@@ -582,10 +592,12 @@ impl PreviewRenderer<'_> {
                 img(path)
                     .max_w(max_width)
                     .rounded_sm()
-                    .with_fallback(move || fallback_image_box(&alt_owned, &src_owned, theme))
+                    .with_fallback(move || {
+                        fallback_image_box(language, &alt_owned, &src_owned, theme)
+                    })
                     .into_any_element()
             }
-            _ => fallback_image_box(alt, src, self.theme),
+            _ => fallback_image_box(self.language, alt, src, self.theme),
         }
     }
 }
@@ -593,6 +605,7 @@ impl PreviewRenderer<'_> {
 impl Render for Preview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let language = self.language;
         let entity = cx.weak_entity();
         let content = if let Some(error) = &self.error {
             div()
@@ -603,18 +616,19 @@ impl Render for Preview {
                 .bg(theme.hover_bg)
                 .text_sm()
                 .text_color(theme.danger)
-                .child(format!("Preview error: {error}"))
+                .child(tr_args(language, TextKey::PreviewError, &[error]))
                 .into_any_element()
         } else if let Some(document) = &self.document {
             if document.blocks.is_empty() {
                 div()
                     .text_sm()
                     .text_color(theme.muted_text)
-                    .child("Nothing to preview")
+                    .child(tr(language, TextKey::NothingToPreview))
                     .into_any_element()
             } else {
                 let renderer = PreviewRenderer {
                     theme,
+                    language,
                     base_file: &self.base_file,
                     workspace_root: &self.workspace_root,
                     entity,
@@ -627,7 +641,7 @@ impl Render for Preview {
             div()
                 .text_sm()
                 .text_color(theme.muted_text)
-                .child("Preview")
+                .child(tr(language, TextKey::PreviewPlaceholder))
                 .into_any_element()
         };
 
