@@ -19,8 +19,10 @@ use craft_wordmodel::{
     Block as WordBlock, Blocks as WordBlocks, CharProps as WordCharProps, Document as WordDocument,
     Paragraph as WordParagraph, Table as WordTable,
 };
+use gridcraft_calc::Calc;
 use gridcraft_core::region::{DateOrder, Grouping};
 use gridcraft_core::{DateSystem, Region, Value};
+use gridcraft_model::{Sheet, StyleTable};
 use gridcraft_numfmt::{NumberFormat, format_value_in};
 use quick_xml::XmlVersion;
 use quick_xml::escape::resolve_predefined_entity;
@@ -36,6 +38,7 @@ const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_SHEET_ROWS: usize = 500;
 const MAX_SHEET_COLUMNS: usize = 50;
+const MAX_XLSX_SHEETS: usize = 50;
 const MAX_DOCX_OUTPUT_BLOCKS: usize = 10_000;
 const MAX_DOCX_TABLE_ROWS: usize = 2_000;
 const MAX_DOCX_TABLE_COLUMNS: usize = 100;
@@ -1232,7 +1235,148 @@ pub fn parse_xlsx(bytes: &[u8]) -> Result<Document> {
 /// Parses an XLSX workbook into the shared document IR, formatting numbers, dates, times and
 /// currency with `region` (decimal/group separators, month and weekday names, AM/PM, and the
 /// region's system short date for built-in formats 14 and 22).
+///
+/// Reads the package with GridCraft's XLSX reader, evaluates every formula with GridCraft's
+/// calculation engine and converts the recalculated workbook to the shared IR. If GridCraft
+/// cannot read or convert the package, the legacy hand-written parser is used as a fallback.
 pub fn parse_xlsx_with_region(bytes: &[u8], region: &Region) -> Result<Document> {
+    match parse_xlsx_gridcraft(bytes, region) {
+        Ok(document) => Ok(document),
+        Err(_) => parse_xlsx_legacy(bytes, region),
+    }
+}
+
+fn parse_xlsx_gridcraft(bytes: &[u8], region: &Region) -> Result<Document> {
+    let functions = gridcraft_xlsx::FunctionInfo {
+        is_builtin: |name| gridcraft_functions::lookup(name).is_some(),
+        is_scalar_arg: |name, index| {
+            gridcraft_functions::lookup(name).is_some_and(|spec| spec.is_scalar_arg(index))
+        },
+    };
+    let (mut workbook, report) = gridcraft_xlsx::read_xlsx_with(bytes, functions)
+        .map_err(|err| parse_error(format!("XLSX read failed: {err}")))?;
+    let sheet_read_failed = report.warnings.iter().any(|warning| {
+        warning.starts_with("the workbook has no worksheets")
+            || (warning.starts_with("sheet \"")
+                && (warning.contains("could not be read") || warning.contains("has no part")))
+    });
+    if sheet_read_failed {
+        return Err(parse_error("XLSX worksheets could not be read"));
+    }
+    let mut calc = Calc::new();
+    calc.recalc_all(&mut workbook);
+    convert_gridcraft_workbook(&workbook, region)
+}
+
+fn convert_gridcraft_workbook(
+    workbook: &gridcraft_model::Workbook,
+    region: &Region,
+) -> Result<Document> {
+    if workbook.sheets.is_empty() {
+        return Err(parse_error("XLSX workbook contains no sheets"));
+    }
+    let date_system = workbook.date_system;
+    let mut formats: HashMap<String, NumberFormat> = HashMap::new();
+    let mut blocks = Vec::new();
+    for sheet in workbook.sheets.iter().take(MAX_XLSX_SHEETS) {
+        let mut rows =
+            gridcraft_sheet_rows(sheet, &workbook.styles, date_system, region, &mut formats);
+        blocks.push(Block::Heading {
+            level: 2,
+            inlines: vec![Inline::Text(sheet.name.clone())],
+        });
+        if !rows.is_empty() {
+            let headers = rows.remove(0);
+            blocks.push(Block::Table { headers, rows });
+        }
+    }
+    Ok(Document { blocks })
+}
+
+fn gridcraft_sheet_rows(
+    sheet: &Sheet,
+    styles: &StyleTable,
+    date_system: DateSystem,
+    region: &Region,
+    formats: &mut HashMap<String, NumberFormat>,
+) -> Vec<Vec<Vec<Inline>>> {
+    let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
+    let mut first_row: Option<u32> = None;
+    for (at, cell) in sheet.cells.iter() {
+        let column = at.col as usize;
+        if column >= MAX_SHEET_COLUMNS {
+            continue;
+        }
+        let code = styles.get(cell.style).num_fmt.as_str();
+        let format = match formats.get(code) {
+            Some(format) => format.clone(),
+            None => {
+                let parsed = NumberFormat::parse(code);
+                formats.insert(code.to_string(), parsed.clone());
+                parsed
+            }
+        };
+        let text = gridcraft_cell_text(&cell.value, &format, date_system, region);
+        if text.is_empty() {
+            continue;
+        }
+        let base_row = match first_row {
+            Some(row) => row,
+            None => {
+                first_row = Some(at.row);
+                at.row
+            }
+        };
+        let row_offset = at.row.saturating_sub(base_row) as usize;
+        if row_offset >= MAX_SHEET_ROWS {
+            break;
+        }
+        if rows.len() <= row_offset {
+            rows.resize(row_offset + 1, Vec::new());
+        }
+        let row = &mut rows[row_offset];
+        if row.len() <= column {
+            row.resize(column + 1, Vec::new());
+        }
+        row[column] = vec![Inline::Text(text)];
+    }
+    while rows
+        .last()
+        .is_some_and(|row| row.iter().all(|cell| cell.is_empty()))
+    {
+        rows.pop();
+    }
+    while rows
+        .first()
+        .is_some_and(|row| row.iter().all(|cell| cell.is_empty()))
+    {
+        rows.remove(0);
+    }
+    rows
+}
+
+fn gridcraft_cell_text(
+    value: &Value,
+    format: &NumberFormat,
+    date_system: DateSystem,
+    region: &Region,
+) -> String {
+    let formatted = format_value_in(value, format, date_system, region).text;
+    if !formatted.is_empty() || matches!(value, Value::Empty) {
+        return formatted;
+    }
+    match value {
+        Value::Bool(true) => "TRUE".to_string(),
+        Value::Bool(false) => "FALSE".to_string(),
+        Value::Error(error) => error.as_str().to_string(),
+        Value::Text(text) => text.to_string(),
+        Value::Number(number) if !number.is_finite() => String::new(),
+        _ => value.display(),
+    }
+}
+
+/// Legacy hand-written XLSX parser, kept as a fallback for files GridCraft cannot read.
+fn parse_xlsx_legacy(bytes: &[u8], region: &Region) -> Result<Document> {
     let mut archive = OfficeArchive::new(bytes)?;
     let workbook_xml = archive
         .read_xml("xl/workbook.xml")?

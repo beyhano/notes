@@ -64,6 +64,7 @@
 | D31 | DOCX export via craft-docx/craft-wordmodel built from the shared Document IR | Build a ZIP/XML writer by hand; PDF-only export | Reuses WordCraft's writer for valid OOXML output with headings/runs/tables; IR mapping keeps features consistent with previews and PDF export. |
 | D32 | PPTX export via craft-pptx built from the shared Document IR | Hand-written PresentationML writer | Completes Office export with the already-adopted PresentationML crate; simple slide splitting and text/table mapping, images as placeholders. |
 | D33 | XLSX export via minimal zip+XML writer; CSV export RFC 4180 with BOM | GridCraft engine writer; external tools | Tables in the IR are already formatted text, so a small OOXML writer (sheet per table, inline strings, bold headers) suffices and avoids heavy model wiring; CSV uses standard quoting/BOM for Excel compatibility. |
+| D34 | XLSX reading/preview uses GridCraft engine (gridcraft-xlsx/model/calc) to recalculate formulas; legacy parser fallback | Cached formula values only | Real formula evaluation (SUM/IF/AVERAGE, cross-sheet refs, error values) plus GridCraft styles/numfmt; fallback keeps previously supported workbooks working. |
 | D29 | In-app PDF export for documents via IR → lopdf layout engine with subsetted Noto Sans fonts | External LibreOffice/converter; HTML print | No external runtime dependency; reuses the shared IR and subset/Type0 font stack; layout is intentionally simple (wrapping, headings, lists, code, tables) with placeholder images and non-clickable links. |
 
 ## Architecture

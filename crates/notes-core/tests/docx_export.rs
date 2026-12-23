@@ -293,6 +293,7 @@ fn csv_and_xlsx_documents_export_and_parse_back() {
     let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>"#;
     let shared = r#"<?xml version="1.0" encoding="UTF-8"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">

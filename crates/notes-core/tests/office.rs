@@ -417,6 +417,7 @@ fn xlsx_parses_sheets_shared_strings_gaps_types_and_order() {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
   <Relationship Id="rId2" Type="worksheet" Target="/xl/worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>"#;
     let shared = r#"<?xml version="1.0" encoding="UTF-8"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -470,7 +471,7 @@ fn xlsx_parses_sheets_shared_strings_gaps_types_and_order() {
                 vec![text("Inline")],
                 vec![text("42")],
                 vec![text("TRUE")],
-                vec![text("Formula")],
+                vec![text("2")],
             ]],
         }
     );
@@ -502,6 +503,7 @@ fn xlsx_formats_dates_percentages_currency_and_custom_numbers() {
     let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="styles" Target="styles.xml"/>
 </Relationships>"#;
     let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -602,6 +604,7 @@ fn xlsx_date1904_workbook_shifts_serial_dates() {
     let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="styles" Target="styles.xml"/>
 </Relationships>"#;
     let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -636,7 +639,7 @@ fn xlsx_date1904_workbook_shifts_serial_dates() {
 #[test]
 fn xlsx_unknown_style_or_format_falls_back_to_general() {
     let workbook = r#"<workbook><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>"#;
-    let rels = r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let rels = r#"<Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="styles" Target="styles.xml"/></Relationships>"#;
     let styles = r#"<styleSheet>
       <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="999"/></cellXfs>
     </styleSheet>"#;
@@ -855,7 +858,7 @@ fn malformed_and_missing_office_parts_return_parse_errors() {
         ),
         (
             "xl/_rels/workbook.xml.rels",
-            r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            r#"<Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
     ]);
     assert!(matches!(
@@ -889,6 +892,7 @@ fn xlsx_fixture(styles: &str, sheet: &str) -> Vec<u8> {
     let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="styles" Target="styles.xml"/>
 </Relationships>"#;
     make_zip(&[
         ("xl/workbook.xml", workbook),
@@ -1046,7 +1050,7 @@ fn xlsx_regional_number_and_date_formatting_follow_the_region() {
 }
 
 #[test]
-fn xlsx_formula_cells_keep_cached_results_and_show_uncached_formulas() {
+fn xlsx_formulas_are_recalculated_with_formats_errors_and_shared_formulas() {
     let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cellXfs count="2">
@@ -1087,24 +1091,285 @@ fn xlsx_formula_cells_keep_cached_results_and_show_uncached_formulas() {
     };
     assert_eq!(
         cell_strings(&rows[0]),
-        vec![
-            "2",
-            "4.00",
-            "ab",
-            "TRUE",
-            "#DIV/0!",
-            "=SUM(A2:B2)",
-            "=A2  *  2",
-            "2026-12-23",
-        ]
+        vec!["2", "4.00", "ab", "TRUE", "#DIV/0!", "6", "4", "46379",]
+    );
+    assert_eq!(cell_strings(&rows[1]), vec!["3", "", "3", "#NAME?"]);
+}
+
+fn xlsx_multi_sheet_fixture(styles: &str, sheets: &[(&str, &str)]) -> Vec<u8> {
+    let mut workbook = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>"#,
+    );
+    let mut rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (index, (name, sheet)) in sheets.iter().enumerate() {
+        let id = index + 1;
+        workbook.push_str(&format!(
+            r#"<sheet name="{name}" sheetId="{id}" r:id="rId{id}"/>"#
+        ));
+        rels.push_str(&format!(
+            r#"<Relationship Id="rId{id}" Type="worksheet" Target="worksheets/sheet{id}.xml"/>"#
+        ));
+        entries.push((format!("xl/worksheets/sheet{id}.xml"), (*sheet).to_string()));
+    }
+    workbook.push_str("</sheets></workbook>");
+    rels.push_str(&format!(
+        r#"<Relationship Id="rId{}" Type="styles" Target="styles.xml"/></Relationships>"#,
+        sheets.len() + 1
+    ));
+    entries.push(("xl/workbook.xml".to_string(), workbook));
+    entries.push(("xl/_rels/workbook.xml.rels".to_string(), rels));
+    entries.push(("xl/styles.xml".to_string(), styles.to_string()));
+    let refs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(name, content)| (name.as_str(), content.as_str()))
+        .collect();
+    make_zip(&refs)
+}
+
+#[test]
+fn xlsx_gridcraft_evaluates_formulas_and_cross_sheet_references() {
+    let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="0.000"/>
+  </numFmts>
+  <cellXfs count="5">
+    <xf numFmtId="0"/>
+    <xf numFmtId="4"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="10"/>
+    <xf numFmtId="164"/>
+  </cellXfs>
+</styleSheet>"##;
+    let sheet1 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>A</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>B</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>C</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>D</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>2</v></c>
+      <c r="B2"><v>15</v></c>
+      <c r="C2"><v>10</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><v>4</v></c>
+      <c r="B3"><v>20</v></c>
+      <c r="C3"><v>30</v></c>
+    </row>
+    <row r="4">
+      <c r="A4"><v>6</v></c>
+    </row>
+    <row r="5">
+      <c r="A5"><f>SUM(A2:A4)</f><v>999</v></c>
+      <c r="B5"><f>A2*2+3</f><v>999</v></c>
+      <c r="C5"><f>IF(B2&gt;10,"büyük","küçük")</f></c>
+      <c r="D5"><f>AVERAGE(A2:A4)</f></c>
+    </row>
+    <row r="6">
+      <c r="A6" t="str"><f>CONCATENATE("a","b","c")</f><v>wrong</v></c>
+      <c r="B6"><f>1/0</f></c>
+      <c r="C6"><f>A5+B5</f></c>
+      <c r="D6"><f>TEXT(1234.5,"#,##0.00")</f></c>
+    </row>
+    <row r="7">
+      <c r="A7"><f>Sheet2!A1</f></c>
+      <c r="B7"><f>Sheet2!A1/2</f></c>
+      <c r="C7"><f>SUM(Sheet2!A1:A2)</f></c>
+      <c r="D7"><f>IF(Sheet2!A1=99,"ok","no")</f></c>
+    </row>
+    <row r="8">
+      <c r="A8" s="4"><f>1/8</f></c>
+      <c r="B8" s="2"><f>DATE(2026,12,23)</f></c>
+      <c r="C8" s="3"><f>1/8</f></c>
+      <c r="D8" s="1"><f>A2+B2</f></c>
+    </row>
+  </sheetData>
+</worksheet>"##;
+    let sheet2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><v>99</v></c></row>
+    <row r="2"><c r="A2"><v>1</v></c></row>
+  </sheetData>
+</worksheet>"#;
+    let bytes = xlsx_multi_sheet_fixture(styles, &[("Calc", sheet1), ("Sheet2", sheet2)]);
+    let document = parse_xlsx(&bytes).expect("xlsx formula parse");
+    assert_eq!(document.blocks.len(), 4);
+    assert_eq!(
+        document.blocks[0],
+        Block::Heading {
+            level: 2,
+            inlines: vec![text("Calc")],
+        }
+    );
+    let Block::Table { headers, rows } = &document.blocks[1] else {
+        panic!("expected Calc table");
+    };
+    assert_eq!(cell_strings(headers), vec!["A", "B", "C", "D"]);
+    assert_eq!(cell_strings(&rows[0]), vec!["2", "15", "10"]);
+    assert_eq!(cell_strings(&rows[1]), vec!["4", "20", "30"]);
+    assert_eq!(cell_strings(&rows[2]), vec!["6"]);
+    assert_eq!(cell_strings(&rows[3]), vec!["12", "7", "büyük", "4"]);
+    assert_eq!(
+        cell_strings(&rows[4]),
+        vec!["abc", "#DIV/0!", "19", "1,234.50"]
+    );
+    assert_eq!(cell_strings(&rows[5]), vec!["99", "49.5", "100", "ok"]);
+    assert_eq!(
+        cell_strings(&rows[6]),
+        vec!["0.125", "12/23/2026", "12.50%", "17.00"]
     );
     assert_eq!(
-        cell_strings(&rows[1]),
-        vec![
-            "=SUM(1,2)".to_string(),
-            String::new(),
-            "7".to_string(),
-            format!("={}", "X".repeat(200)),
-        ]
+        document.blocks[2],
+        Block::Heading {
+            level: 2,
+            inlines: vec![text("Sheet2")],
+        }
     );
+    let Block::Table { headers, rows } = &document.blocks[3] else {
+        panic!("expected Sheet2 table");
+    };
+    assert_eq!(cell_strings(headers), vec!["99"]);
+    assert_eq!(cell_strings(&rows[0]), vec!["1"]);
+
+    let tr = parse_xlsx_with_region(&bytes, &TR_TR).expect("turkish formula parse");
+    let Block::Table { rows, .. } = &tr.blocks[1] else {
+        panic!("expected Calc table");
+    };
+    assert_eq!(
+        cell_strings(&rows[6]),
+        vec!["0,125", "23.12.2026", "12,50%", "17,00"]
+    );
+}
+
+#[test]
+fn xlsx_gridcraft_read_failure_falls_back_to_legacy_parser() {
+    let styles = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="2">
+    <xf numFmtId="0"/>
+    <xf numFmtId="14"/>
+  </cellXfs>
+</styleSheet>"##;
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package>
+  <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+    <sheets>
+      <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+    </sheets>
+  </workbook>
+</package>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="styles" Target="styles.xml"/>
+</Relationships>"#;
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>V</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="1"><v>46379</v></c>
+      <c r="B2"><f>1+1</f></c>
+      <c r="C2"><f>2+2</f><v>4</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+    let bytes = make_zip(&[
+        ("xl/workbook.xml", workbook),
+        ("xl/_rels/workbook.xml.rels", rels),
+        ("xl/styles.xml", styles),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ]);
+    assert!(
+        gridcraft_xlsx::read_xlsx(&bytes).is_err(),
+        "fixture must be rejected by GridCraft so the legacy fallback runs"
+    );
+    let document = parse_xlsx(&bytes).expect("legacy fallback parse");
+    assert_eq!(
+        document.blocks[1],
+        Block::Table {
+            headers: vec![vec![text("V")]],
+            rows: vec![vec![
+                vec![text("12/23/2026")],
+                vec![text("=1+1")],
+                vec![text("4")],
+            ]],
+        }
+    );
+}
+
+fn column_label(mut index: usize) -> String {
+    let mut label = String::new();
+    loop {
+        label.insert(0, char::from(b'A' + (index % 26) as u8));
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    label
+}
+
+#[test]
+fn xlsx_gridcraft_conversion_caps_sheets_rows_and_columns() {
+    let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="1"><xf numFmtId="0"/></cellXfs>
+</styleSheet>"#;
+    let mut big_sheet = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for row in 1..=505usize {
+        big_sheet.push_str(&format!(r#"<row r="{row}">"#));
+        for column in 0..60usize {
+            let reference = format!("{}{}", column_label(column), row);
+            big_sheet.push_str(&format!(r#"<c r="{reference}"><v>{row}</v></c>"#));
+        }
+        big_sheet.push_str("</row>");
+    }
+    big_sheet.push_str("</sheetData></worksheet>");
+    let small_sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>
+</worksheet>"#;
+    let names: Vec<String> = (1..=52).map(|index| format!("Sheet{index}")).collect();
+    let sheets_xml: Vec<String> = (0..52)
+        .map(|index| {
+            if index == 0 {
+                big_sheet.clone()
+            } else {
+                small_sheet.to_string()
+            }
+        })
+        .collect();
+    let sheets: Vec<(&str, &str)> = names
+        .iter()
+        .zip(sheets_xml.iter())
+        .map(|(name, sheet)| (name.as_str(), sheet.as_str()))
+        .collect();
+    let bytes = xlsx_multi_sheet_fixture(styles, &sheets);
+    let document = parse_xlsx(&bytes).expect("capped xlsx parse");
+    assert_eq!(document.blocks.len(), 100);
+    let Block::Table { headers, rows } = &document.blocks[1] else {
+        panic!("expected table");
+    };
+    assert_eq!(headers.len(), 50);
+    assert_eq!(rows.len(), 499);
+    assert!(rows.iter().all(|row| row.len() <= 50));
 }
