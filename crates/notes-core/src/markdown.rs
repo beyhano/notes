@@ -383,5 +383,10 @@ fn parse_table(events: &mut Parser<'_>) -> Block {
         headers = rows.remove(0);
     }
 
-    Block::Table { headers, rows }
+    Block::Table {
+        headers,
+        rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
+    }
 }

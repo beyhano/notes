@@ -206,6 +206,8 @@ fn markdown_table_with_inline_cells() {
                 ],
                 vec![vec![t("b")], vec![t("2")]],
             ],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }],
     };
     assert_eq!(doc, expected);
@@ -455,6 +457,8 @@ fn html_table_thead_and_tbody() {
                 vec![vec![Inline::Bold(vec![t("a")])], vec![t("1")]],
                 vec![vec![t("b")], vec![t("2")]],
             ],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }],
     };
     assert_eq!(doc, expected);
@@ -469,6 +473,8 @@ fn html_table_first_row_becomes_header_without_thead() {
         blocks: vec![Block::Table {
             headers: vec![vec![t("H1")], vec![t("H2")]],
             rows: vec![vec![vec![t("a")], vec![t("b")]]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }],
     };
     assert_eq!(doc, expected);

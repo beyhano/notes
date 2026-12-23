@@ -245,7 +245,12 @@ pub fn parse_csv(bytes: &[u8]) -> Result<Document> {
         .into_iter()
         .map(|row| row.into_iter().map(cell_inlines).collect())
         .collect();
-    Ok(Document::new(vec![Block::Table { headers, rows }]))
+    Ok(Document::new(vec![Block::Table {
+        headers,
+        rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
+    }]))
 }
 
 #[cfg(test)]

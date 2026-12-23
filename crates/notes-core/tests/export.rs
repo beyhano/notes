@@ -270,6 +270,8 @@ fn all_blocks_and_long_text_export_without_panics() {
         Block::Table {
             headers: vec![vec![text("H1")], vec![text("H2")]],
             rows: vec![vec![vec![text("A")], vec![text("B")]]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Image {
             alt: "resim açıklaması".to_string(),
@@ -425,6 +427,8 @@ fn deep_nesting_and_wide_tables_are_capped_without_panicking() {
         Block::Table {
             headers: wide_headers,
             rows: vec![wide_row],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
     ]);
     let bytes = document_to_pdf(&document, None).expect("export capped document");

@@ -18,6 +18,8 @@ fn table_doc(headers: &[&str], rows: &[&[&str]]) -> Document {
             .iter()
             .map(|row| cells(row))
             .collect::<Vec<Vec<Vec<Inline>>>>(),
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
     }])
 }
 
@@ -64,7 +66,7 @@ fn sheet_tables(document: &Document) -> Vec<(String, Vec<String>, Vec<Vec<String
                 }
                 current = Some((plain(inlines), Vec::new(), Vec::new()));
             }
-            Block::Table { headers, rows } => {
+            Block::Table { headers, rows, .. } => {
                 let sheet = current.as_mut().expect("table after sheet heading");
                 sheet.1 = headers.iter().map(|cell| plain(cell)).collect();
                 sheet.2 = rows
@@ -128,6 +130,8 @@ fn multiple_tables_use_sanitized_unique_sheet_names_in_order() {
         Block::Table {
             headers: cells(&["first"]),
             rows: vec![cells(&["1"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Heading {
             level: 2,
@@ -136,6 +140,8 @@ fn multiple_tables_use_sanitized_unique_sheet_names_in_order() {
         Block::Table {
             headers: cells(&["second"]),
             rows: vec![cells(&["2"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Heading {
             level: 2,
@@ -144,6 +150,8 @@ fn multiple_tables_use_sanitized_unique_sheet_names_in_order() {
         Block::Table {
             headers: cells(&["third"]),
             rows: vec![cells(&["3"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Heading {
             level: 2,
@@ -152,6 +160,8 @@ fn multiple_tables_use_sanitized_unique_sheet_names_in_order() {
         Block::Table {
             headers: cells(&["fourth"]),
             rows: vec![cells(&["4"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
     ]);
     let bytes = document_to_xlsx(&document, None).expect("export xlsx");
@@ -259,6 +269,8 @@ fn xml_special_characters_controls_and_whitespace_round_trip() {
             cells(&["  spaces  ", "a\u{0007}b", "line1\nline2"]),
             cells(&["", "tail", "amp &amp; literal"]),
         ],
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
     }]);
     let bytes = document_to_xlsx(&document, None).expect("export xlsx");
     let sheet_xml = read_zip_entry(&bytes, "xl/worksheets/sheet1.xml").expect("sheet xml");
@@ -293,6 +305,8 @@ fn caps_limit_sheets_rows_columns_and_cell_length() {
                     Block::Table {
                         headers: cells(&["h"]),
                         rows: vec![cells(&["v"])],
+                        header_spans: Vec::new(),
+                        row_spans: Vec::new(),
                     },
                 ]
             })
@@ -312,6 +326,8 @@ fn caps_limit_sheets_rows_columns_and_cell_length() {
     let tall = Document::new(vec![Block::Table {
         headers: cells(&["header"]),
         rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
     }]);
     let bytes = document_to_xlsx(&tall, None).expect("export tall");
     let sheet_xml = read_zip_entry(&bytes, "xl/worksheets/sheet1.xml").expect("sheet xml");

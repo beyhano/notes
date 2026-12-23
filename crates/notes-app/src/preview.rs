@@ -202,6 +202,163 @@ enum InlineSegment {
     Image { alt: String, src: String },
 }
 
+const TABLE_MIN_COLUMN_WEIGHT: f32 = 6.0;
+const TABLE_MAX_COLUMN_WEIGHT: f32 = 48.0;
+const TABLE_MAX_CELL_CHARS: usize = 80;
+
+#[derive(Debug, Clone, PartialEq)]
+struct TableLayout {
+    columns: usize,
+    weights: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TableRowCellLayout {
+    /// Index into the row's cells; `None` is an empty padding cell.
+    cell: Option<usize>,
+    span: usize,
+    weight: f32,
+}
+
+fn inline_char_count(inlines: &[Inline], remaining: &mut usize) -> usize {
+    let mut count = 0;
+    for inline in inlines {
+        if *remaining == 0 {
+            break;
+        }
+        match inline {
+            Inline::Text(text) | Inline::Code(text) => {
+                let chars = text.chars().count().min(*remaining);
+                *remaining -= chars;
+                count += chars;
+            }
+            Inline::Bold(children)
+            | Inline::Italic(children)
+            | Inline::Strikethrough(children)
+            | Inline::Link { text: children, .. } => {
+                count += inline_char_count(children, remaining);
+            }
+            Inline::Image { alt, .. } => {
+                let chars = alt.chars().count().min(*remaining);
+                *remaining -= chars;
+                count += chars;
+            }
+            Inline::LineBreak => {
+                *remaining -= 1;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn cell_char_count(cell: &[Inline]) -> usize {
+    let mut remaining = TABLE_MAX_CELL_CHARS;
+    inline_char_count(cell, &mut remaining)
+}
+
+fn cell_span(spans: &[u16], index: usize) -> usize {
+    spans
+        .get(index)
+        .copied()
+        .map(|span| usize::from(span.max(1)))
+        .unwrap_or(1)
+}
+
+fn row_span_total(spans: &[u16], cells: usize) -> usize {
+    (0..cells).map(|index| cell_span(spans, index)).sum()
+}
+
+fn table_column_count(
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    header_spans: &[u16],
+    row_spans: &[Vec<u16>],
+) -> usize {
+    let header_columns = row_span_total(header_spans, headers.len());
+    rows.iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            row_span_total(spans, row.len())
+        })
+        .max()
+        .unwrap_or(0)
+        .max(header_columns)
+}
+
+fn table_column_layout(
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    header_spans: &[u16],
+    row_spans: &[Vec<u16>],
+) -> TableLayout {
+    let columns = table_column_count(headers, rows, header_spans, row_spans);
+    if columns == 0 {
+        return TableLayout {
+            columns,
+            weights: Vec::new(),
+        };
+    }
+    let mut content = vec![0usize; columns];
+    let mut apply_row = |cells: &[Vec<Inline>], spans: &[u16]| {
+        let mut column = 0usize;
+        for (index, cell) in cells.iter().enumerate() {
+            if column >= columns {
+                break;
+            }
+            let span = cell_span(spans, index).min(columns - column);
+            let contribution = cell_char_count(cell).div_ceil(span);
+            for slot in &mut content[column..column + span] {
+                *slot = (*slot).max(contribution);
+            }
+            column += span;
+        }
+    };
+    apply_row(headers, header_spans);
+    for (row_index, row) in rows.iter().enumerate() {
+        let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+        apply_row(row, spans);
+    }
+    let weights = content
+        .into_iter()
+        .map(|chars| (chars as f32).clamp(TABLE_MIN_COLUMN_WEIGHT, TABLE_MAX_COLUMN_WEIGHT))
+        .collect();
+    TableLayout { columns, weights }
+}
+
+fn table_row_layout(
+    cell_count: usize,
+    spans: &[u16],
+    layout: &TableLayout,
+) -> Vec<TableRowCellLayout> {
+    let mut cells = Vec::new();
+    let mut column = 0usize;
+    for index in 0..cell_count {
+        if column >= layout.columns {
+            break;
+        }
+        let span = cell_span(spans, index).min(layout.columns - column);
+        let weight = layout.weights[column..column + span].iter().sum();
+        cells.push(TableRowCellLayout {
+            cell: Some(index),
+            span,
+            weight,
+        });
+        column += span;
+    }
+    while column < layout.columns {
+        let weight = layout.weights[column];
+        cells.push(TableRowCellLayout {
+            cell: None,
+            span: 1,
+            weight,
+        });
+        column += 1;
+    }
+    cells
+}
+
 struct PreviewRenderer<'a> {
     theme: Theme,
     language: Language,
@@ -349,7 +506,12 @@ impl PreviewRenderer<'_> {
                 .border_color(theme.quote_border)
                 .child(self.render_blocks(blocks, &format!("{id}-quote")))
                 .into_any_element(),
-            Block::Table { headers, rows } => self.render_table(headers, rows, id),
+            Block::Table {
+                headers,
+                rows,
+                header_spans,
+                row_spans,
+            } => self.render_table(headers, rows, header_spans, row_spans, id),
             Block::Image { alt, src } => self.render_image(alt, src, false),
             Block::ThematicBreak => div()
                 .w_full()
@@ -363,19 +525,19 @@ impl PreviewRenderer<'_> {
         &self,
         headers: &[Vec<Inline>],
         rows: &[Vec<Vec<Inline>>],
+        header_spans: &[u16],
+        row_spans: &[Vec<u16>],
         id: &str,
     ) -> AnyElement {
         let theme = self.theme;
-        let columns = headers
-            .len()
-            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-        if columns == 0 {
+        let layout = table_column_layout(headers, rows, header_spans, row_spans);
+        if layout.columns == 0 {
             return div().into_any_element();
         }
 
         let mut table = div()
             .w_full()
-            .min_w(px(columns as f32 * 120.0))
+            .min_w(px(layout.columns as f32 * 120.0))
             .flex()
             .flex_col()
             .border_1()
@@ -383,44 +545,62 @@ impl PreviewRenderer<'_> {
             .rounded_sm()
             .overflow_hidden();
 
-        let render_row = |cells: &[Vec<Inline>], header: bool, row_id: &str| -> Div {
-            let mut row = div().w_full().flex().flex_row().bg(if header {
-                theme.table_header_bg
-            } else {
-                theme.editor_bg
-            });
-            for column in 0..columns {
-                let cell = cells.get(column);
-                let mut cell_div = div()
-                    .flex_1()
-                    .min_w(px(60.0))
-                    .px_3()
-                    .py_2()
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_sm();
-                if header {
-                    cell_div = cell_div
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.heading);
+        let render_row =
+            |cells: &[Vec<Inline>], spans: &[u16], header: bool, row_id: &str| -> Div {
+                let mut row = div().w_full().flex().flex_row().bg(if header {
+                    theme.table_header_bg
                 } else {
-                    cell_div = cell_div.text_color(theme.text);
+                    theme.editor_bg
+                });
+                for (position, cell_layout) in table_row_layout(cells.len(), spans, &layout)
+                    .into_iter()
+                    .enumerate()
+                {
+                    debug_assert!(cell_layout.span >= 1);
+                    let mut cell_div = div()
+                        .flex_basis(px(0.0))
+                        .flex_grow(cell_layout.weight)
+                        .min_w(px(0.0))
+                        .px_3()
+                        .py_2()
+                        .border_r_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_sm();
+                    if header {
+                        cell_div = cell_div
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.heading);
+                    } else {
+                        cell_div = cell_div.text_color(theme.text);
+                    }
+                    if let Some(index) = cell_layout.cell
+                        && let Some(inlines) = cells.get(index)
+                    {
+                        cell_div = cell_div
+                            .child(self.render_inlines(inlines, &format!("{row_id}-c{position}")));
+                    }
+                    row = row.child(cell_div);
                 }
-                if let Some(inlines) = cell {
-                    cell_div = cell_div
-                        .child(self.render_inlines(inlines, &format!("{row_id}-c{column}")));
-                }
-                row = row.child(cell_div);
-            }
-            row
-        };
+                row
+            };
 
         if !headers.is_empty() {
-            table = table.child(render_row(headers, true, &format!("{id}-head")));
+            table = table.child(render_row(
+                headers,
+                header_spans,
+                true,
+                &format!("{id}-head"),
+            ));
         }
         for (row_index, row) in rows.iter().enumerate() {
-            table = table.child(render_row(row, false, &format!("{id}-row-{row_index}")));
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            table = table.child(render_row(
+                row,
+                spans,
+                false,
+                &format!("{id}-row-{row_index}"),
+            ));
         }
         div()
             .id(format!("{id}-table-scroll"))
@@ -772,5 +952,134 @@ mod tests {
         assert!(is_current_generation(7, 7));
         assert!(!is_current_generation(6, 7));
         assert!(!is_current_generation(7, 8));
+    }
+
+    fn text_cell(value: &str) -> Vec<Inline> {
+        vec![Inline::Text(value.to_string())]
+    }
+
+    #[test]
+    fn table_column_layout_counts_spans_and_weights_content() {
+        let headers: Vec<Vec<Inline>> = Vec::new();
+        let rows = vec![
+            vec![text_cell("Section title spanning all columns")],
+            vec![text_cell("1"), text_cell(&"x".repeat(100)), text_cell("3")],
+        ];
+        let header_spans: Vec<u16> = Vec::new();
+        let row_spans = vec![vec![4], vec![1, 2, 1]];
+        let layout = table_column_layout(&headers, &rows, &header_spans, &row_spans);
+        assert_eq!(layout.columns, 4);
+        assert_eq!(layout.weights.len(), 4);
+        assert_eq!(layout.weights[0], 9.0);
+        assert_eq!(layout.weights[1], 40.0);
+        assert_eq!(layout.weights[2], 40.0);
+        assert_eq!(layout.weights[3], 9.0);
+    }
+
+    #[test]
+    fn table_column_layout_caps_long_single_column_cells() {
+        let layout = table_column_layout(&[text_cell(&"x".repeat(200))], &[], &[], &[]);
+        assert_eq!(layout.columns, 1);
+        assert_eq!(layout.weights, vec![TABLE_MAX_COLUMN_WEIGHT]);
+    }
+
+    #[test]
+    fn table_column_layout_uses_min_weight_for_empty_and_ragged_columns() {
+        let headers = vec![text_cell("A"), text_cell(""), text_cell("C")];
+        let rows = vec![vec![text_cell("1")]];
+        let layout = table_column_layout(&headers, &rows, &[], &[]);
+        assert_eq!(layout.columns, 3);
+        assert_eq!(layout.weights, vec![6.0, 6.0, 6.0]);
+        let empty = table_column_layout(&[], &[], &[], &[]);
+        assert_eq!(empty.columns, 0);
+        assert!(empty.weights.is_empty());
+    }
+
+    #[test]
+    fn table_column_layout_handles_missing_and_zero_spans() {
+        let headers = vec![text_cell("H")];
+        let rows = vec![vec![text_cell("a")]];
+        let layout = table_column_layout(&headers, &rows, &[0], &[vec![3]]);
+        assert_eq!(layout.columns, 3);
+        let row_spans = [0u16];
+        let row = table_row_layout(2, &row_spans, &layout);
+        assert_eq!(row.len(), 3);
+        assert_eq!(row[0].cell, Some(0));
+        assert_eq!(row[0].span, 1);
+        assert_eq!(row[1].cell, Some(1));
+        assert_eq!(row[1].span, 1);
+        assert_eq!(row[2].cell, None);
+    }
+
+    #[test]
+    fn table_row_layout_spans_padding_and_overflow() {
+        let layout = TableLayout {
+            columns: 4,
+            weights: vec![6.0, 12.0, 18.0, 24.0],
+        };
+        let row = table_row_layout(1, &[2], &layout);
+        assert_eq!(
+            row,
+            vec![
+                TableRowCellLayout {
+                    cell: Some(0),
+                    span: 2,
+                    weight: 18.0,
+                },
+                TableRowCellLayout {
+                    cell: None,
+                    span: 1,
+                    weight: 18.0,
+                },
+                TableRowCellLayout {
+                    cell: None,
+                    span: 1,
+                    weight: 24.0,
+                },
+            ]
+        );
+
+        let overflow_layout = TableLayout {
+            columns: 3,
+            weights: vec![6.0, 12.0, 18.0],
+        };
+        let overflow = table_row_layout(3, &[2, 1, 5], &overflow_layout);
+        assert_eq!(
+            overflow,
+            vec![
+                TableRowCellLayout {
+                    cell: Some(0),
+                    span: 2,
+                    weight: 18.0,
+                },
+                TableRowCellLayout {
+                    cell: Some(1),
+                    span: 1,
+                    weight: 18.0,
+                },
+            ]
+        );
+        let extra_cells = table_row_layout(5, &[], &overflow_layout);
+        assert_eq!(extra_cells.len(), 3);
+        assert!(extra_cells.iter().all(|cell| cell.cell.is_some()));
+    }
+
+    #[test]
+    fn table_cell_char_counts_handle_nested_inlines_and_cap() {
+        let nested = vec![
+            Inline::Bold(vec![Inline::Text("abcd".to_string())]),
+            Inline::Text("ef".to_string()),
+            Inline::LineBreak,
+        ];
+        assert_eq!(cell_char_count(&nested), 7);
+        let long = vec![Inline::Text("x".repeat(200))];
+        assert_eq!(cell_char_count(&long), TABLE_MAX_CELL_CHARS);
+        assert_eq!(
+            cell_char_count(&[Inline::Image {
+                alt: "alt".to_string(),
+                src: "x.png".to_string()
+            }]),
+            3
+        );
     }
 }

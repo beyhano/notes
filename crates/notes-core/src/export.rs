@@ -47,6 +47,60 @@ use crate::pdf_edit::{
     font_descriptor_metrics, format_pdf_number, map_glyph, pdf_utf16_string,
 };
 
+fn table_span(spans: &[u16], index: usize) -> usize {
+    spans
+        .get(index)
+        .copied()
+        .map(|span| usize::from(span.max(1)))
+        .unwrap_or(1)
+}
+
+fn table_row_columns(cells: usize, spans: &[u16]) -> usize {
+    (0..cells).map(|index| table_span(spans, index)).sum()
+}
+
+fn table_columns(
+    headers: &[Vec<Inline>],
+    header_spans: &[u16],
+    rows: &[Vec<Vec<Inline>>],
+    row_spans: &[Vec<u16>],
+) -> usize {
+    let header_columns = table_row_columns(headers.len(), header_spans);
+    rows.iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            table_row_columns(row.len(), spans)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(header_columns)
+}
+
+/// Places a row's cells on the column grid as `(cell_index, start_column, span)`,
+/// appending `None` padding cells for uncovered columns.
+fn table_row_cells(
+    cell_count: usize,
+    spans: &[u16],
+    columns: usize,
+) -> Vec<(Option<usize>, usize, usize)> {
+    let mut cells = Vec::new();
+    let mut column = 0usize;
+    for index in 0..cell_count {
+        if column >= columns {
+            break;
+        }
+        let span = table_span(spans, index).min(columns - column);
+        cells.push((Some(index), column, span));
+        column += span;
+    }
+    while column < columns {
+        cells.push((None, column, 1));
+        column += 1;
+    }
+    cells
+}
+
 const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
 const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
 const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Italic.ttf");
@@ -1093,6 +1147,12 @@ enum Op {
     },
 }
 
+struct PdfTableRowCell {
+    start: usize,
+    span: usize,
+    lines: Vec<Vec<StyledSpan>>,
+}
+
 struct LayoutBuilder<'a> {
     fonts: &'a ExportFonts,
     pages: Vec<Vec<Op>>,
@@ -1572,27 +1632,42 @@ impl<'a> LayoutBuilder<'a> {
     fn table_column_widths(
         &self,
         headers: &[Vec<Inline>],
+        header_spans: &[u16],
         rows: &[Vec<Vec<Inline>>],
+        row_spans: &[Vec<u16>],
         columns: usize,
         available: f32,
-        has_header: bool,
     ) -> Vec<f32> {
         let pad = 4.0f32;
         let min_col = 32.0f32;
-        let mut desired = Vec::with_capacity(columns);
-        for column in 0..columns {
-            let mut max_width = 0.0f32;
-            if has_header && let Some(cell) = headers.get(column) {
+        let mut desired = vec![0.0f32; columns];
+        let mut apply_row = |cells: &[Vec<Inline>], spans: &[u16], header: bool| {
+            for (cell_index, start, span) in table_row_cells(cells.len(), spans, columns) {
+                let Some(cell) = cell_index.and_then(|index| cells.get(index)) else {
+                    continue;
+                };
                 let text = sanitize_text(&plain_text(cell), false, MAX_TEXT_CHARS);
-                max_width = max_width.max(self.fonts.text_width(FaceKind::Bold, 9.0, &text));
-            }
-            for row in rows {
-                if let Some(cell) = row.get(column) {
-                    let text = sanitize_text(&plain_text(cell), false, MAX_TEXT_CHARS);
-                    max_width = max_width.max(self.fonts.text_width(FaceKind::Regular, 9.0, &text));
+                let face = if header {
+                    FaceKind::Bold
+                } else {
+                    FaceKind::Regular
+                };
+                let width = self.fonts.text_width(face, 9.0, &text) + 2.0 * pad;
+                let per_column = width / span as f32;
+                for slot in &mut desired[start..start + span] {
+                    *slot = slot.max(per_column);
                 }
             }
-            desired.push((max_width + 2.0 * pad).clamp(min_col, available.max(min_col)));
+        };
+        if headers.iter().any(|cell| !cell.is_empty()) {
+            apply_row(headers, header_spans, true);
+        }
+        for (row_index, row) in rows.iter().enumerate() {
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            apply_row(row, spans, false);
+        }
+        for width in &mut desired {
+            *width = width.clamp(min_col, available.max(min_col));
         }
         let total: f32 = desired.iter().sum();
         if total <= available {
@@ -1623,39 +1698,54 @@ impl<'a> LayoutBuilder<'a> {
 
     fn table_row_lines(
         &self,
-        cells: &[&[Inline]],
+        cells: &[Vec<Inline>],
+        spans: &[u16],
         widths: &[f32],
+        columns: usize,
         header: bool,
-    ) -> Vec<Vec<Vec<StyledSpan>>> {
+    ) -> Vec<PdfTableRowCell> {
         let pad_h = 4.0f32;
-        cells
-            .iter()
-            .enumerate()
-            .map(|(column, inlines)| {
-                let width = widths.get(column).copied().unwrap_or(32.0);
+        table_row_cells(cells.len(), spans, columns)
+            .into_iter()
+            .map(|(cell_index, start, span)| {
+                let width: f32 = widths
+                    .get(start..start + span)
+                    .map(|slice| slice.iter().sum())
+                    .unwrap_or(32.0);
                 let max_width = (width - 2.0 * pad_h).max(10.0);
-                let mut remaining = MAX_TEXT_CHARS;
-                layout_inline_lines(
-                    inlines,
-                    9.0,
-                    header,
-                    max_width,
-                    TEXT_COLOR,
-                    self.fonts,
-                    &mut remaining,
-                )
+                let lines = match cell_index.and_then(|index| cells.get(index)) {
+                    Some(inlines) => {
+                        let mut remaining = MAX_TEXT_CHARS;
+                        layout_inline_lines(
+                            inlines,
+                            9.0,
+                            header,
+                            max_width,
+                            TEXT_COLOR,
+                            self.fonts,
+                            &mut remaining,
+                        )
+                    }
+                    None => Vec::new(),
+                };
+                PdfTableRowCell { start, span, lines }
             })
             .collect()
     }
 
     fn emit_table_row(
         &mut self,
-        cell_lines: &[Vec<Vec<StyledSpan>>],
+        cells: &[PdfTableRowCell],
         widths: &[f32],
         header: bool,
         indent: f32,
     ) {
-        let total_lines = cell_lines.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let total_lines = cells
+            .iter()
+            .map(|cell| cell.lines.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let line_height = 12.0f32;
         let pad_v = 4.0f32;
         let pad_h = 4.0f32;
@@ -1714,7 +1804,11 @@ impl<'a> LayoutBuilder<'a> {
                 });
             }
             let mut x_cursor = row_x;
-            for (column, width) in widths.iter().enumerate() {
+            for cell in cells {
+                let width: f32 = widths
+                    .get(cell.start..cell.start + cell.span)
+                    .map(|slice| slice.iter().sum())
+                    .unwrap_or(0.0);
                 if let Some(page) = self.pages.last_mut() {
                     page.push(Op::Line {
                         x1: x_cursor,
@@ -1725,21 +1819,9 @@ impl<'a> LayoutBuilder<'a> {
                         width: 0.5,
                     });
                 }
-                if column + 1 == widths.len()
-                    && let Some(page) = self.pages.last_mut()
-                {
-                    page.push(Op::Line {
-                        x1: x_cursor + width,
-                        y1: row_y,
-                        x2: x_cursor + width,
-                        y2: row_y + height,
-                        color: TABLE_BORDER,
-                        width: 0.5,
-                    });
-                }
-                if let Some(cell) = cell_lines.get(column) {
+                if cell.span > 0 {
                     for line_offset in 0..segment_lines {
-                        if let Some(spans) = cell.get(start + line_offset) {
+                        if let Some(spans) = cell.lines.get(start + line_offset) {
                             let line_top = row_y + pad_v + line_offset as f32 * line_height;
                             let line_bottom = line_top + line_height;
                             let baseline = line_bottom - line_height * 0.20;
@@ -1755,6 +1837,16 @@ impl<'a> LayoutBuilder<'a> {
                 }
                 x_cursor += width;
             }
+            if let Some(page) = self.pages.last_mut() {
+                page.push(Op::Line {
+                    x1: x_cursor,
+                    y1: row_y,
+                    x2: x_cursor,
+                    y2: row_y + height,
+                    color: TABLE_BORDER,
+                    width: 0.5,
+                });
+            }
             self.y = row_y + height;
             start = end;
             if start < total_lines {
@@ -1763,58 +1855,66 @@ impl<'a> LayoutBuilder<'a> {
         }
     }
 
-    fn layout_table(&mut self, headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>], indent: f32) {
+    fn layout_table(
+        &mut self,
+        headers: &[Vec<Inline>],
+        header_spans: &[u16],
+        rows: &[Vec<Vec<Inline>>],
+        row_spans: &[Vec<u16>],
+        indent: f32,
+    ) {
         let available = (CONTENT_WIDTH - indent).max(40.0);
-        let mut columns = headers
-            .len()
-            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let raw_columns = table_columns(headers, header_spans, rows, row_spans);
         let width_cap = ((available / 32.0).floor() as usize).max(1);
-        columns = columns.min(MAX_TABLE_COLUMNS).min(width_cap);
+        let columns = raw_columns.min(MAX_TABLE_COLUMNS).min(width_cap);
         if columns == 0 {
             return;
         }
-        let has_header = headers.iter().take(columns).any(|cell| !cell.is_empty());
-        let widths = self.table_column_widths(headers, rows, columns, available, has_header);
-        let header_cells: Vec<&[Inline]> = (0..columns)
-            .map(|column| headers.get(column).map(Vec::as_slice).unwrap_or(&[][..]))
-            .collect();
-        let header_lines = if has_header {
-            Some(self.table_row_lines(&header_cells, &widths, true))
-        } else {
-            None
-        };
+        let has_header = headers.iter().any(|cell| !cell.is_empty());
+        let widths =
+            self.table_column_widths(headers, header_spans, rows, row_spans, columns, available);
+        let header_cells =
+            has_header.then(|| self.table_row_lines(headers, header_spans, &widths, columns, true));
         if self.y > MARGIN + 0.01 {
             self.y += 4.0;
         }
-        if let Some(header_lines) = &header_lines {
-            let header_height =
-                (header_lines.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32) * 12.0 + 8.0;
+        if let Some(header_cells) = &header_cells {
+            let header_lines = header_cells
+                .iter()
+                .map(|cell| cell.lines.len())
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let header_height = header_lines as f32 * 12.0 + 8.0;
             self.ensure_space(header_height.min(120.0));
             if self.page_limit_hit {
                 return;
             }
-            self.emit_table_row(header_lines, &widths, true, indent);
+            self.emit_table_row(header_cells, &widths, true, indent);
         }
-        for row in rows {
+        for (row_index, row) in rows.iter().enumerate() {
             if self.page_limit_hit {
                 break;
             }
-            let cells: Vec<&[Inline]> = (0..columns)
-                .map(|column| row.get(column).map(Vec::as_slice).unwrap_or(&[][..]))
-                .collect();
-            let lines = self.table_row_lines(&cells, &widths, false);
-            let row_height =
-                (lines.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32) * 12.0 + 8.0;
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            let row_cells = self.table_row_lines(row, spans, &widths, columns, false);
+            let row_lines = row_cells
+                .iter()
+                .map(|cell| cell.lines.len())
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let row_height = row_lines as f32 * 12.0 + 8.0;
             if self.y + row_height > CONTENT_BOTTOM && self.y > MARGIN + 0.01 {
                 self.new_page();
                 if self.page_limit_hit {
                     break;
                 }
-                if let Some(header_lines) = &header_lines {
-                    self.emit_table_row(header_lines, &widths, true, indent);
+                if let Some(header_cells) = &header_cells {
+                    self.emit_table_row(header_cells, &widths, true, indent);
                 }
             }
-            self.emit_table_row(&lines, &widths, false, indent);
+            self.emit_table_row(&row_cells, &widths, false, indent);
         }
         self.y += 6.0;
     }
@@ -1931,8 +2031,13 @@ impl<'a> LayoutBuilder<'a> {
                     self.quote_bars.pop();
                     self.y += 4.0;
                 }
-                Block::Table { headers, rows } => {
-                    self.layout_table(headers, rows, indent);
+                Block::Table {
+                    headers,
+                    rows,
+                    header_spans,
+                    row_spans,
+                } => {
+                    self.layout_table(headers, header_spans, rows, row_spans, indent);
                 }
                 Block::Image { alt, src } => {
                     self.layout_image(src, alt, indent);
@@ -2950,16 +3055,38 @@ impl DocxBuilder {
         cell
     }
 
+    fn docx_table_row(
+        &mut self,
+        inlines: &[Vec<Inline>],
+        spans: &[u16],
+        columns: usize,
+        column_width: f32,
+        header: bool,
+        props: &CharProps,
+    ) -> Vec<Cell> {
+        let mut cells = Vec::with_capacity(columns);
+        for (cell_index, _start, span) in table_row_cells(inlines.len(), spans, columns) {
+            let cell_inlines = cell_index
+                .and_then(|index| inlines.get(index))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut cell = self.table_cell(cell_inlines, header, props, column_width * span as f32);
+            cell.props.span = span.clamp(1, 50) as u32;
+            cells.push(cell);
+        }
+        cells
+    }
+
     fn table(
         &mut self,
         headers: &[Vec<Inline>],
         rows: &[Vec<Vec<Inline>>],
+        header_spans: &[u16],
+        row_spans: &[Vec<u16>],
         indent: f32,
         props: &CharProps,
     ) -> Option<Table> {
-        let raw_columns = headers
-            .len()
-            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let raw_columns = table_columns(headers, header_spans, rows, row_spans);
         let columns = raw_columns.min(MAX_TABLE_COLUMNS);
         if columns == 0 {
             return None;
@@ -2969,11 +3096,7 @@ impl DocxBuilder {
         let mut word_rows: Vec<Row> = Vec::new();
         let has_header = headers.iter().take(columns).any(|cell| !cell.is_empty());
         if has_header && self.paragraph_budget > 0 {
-            let mut cells = Vec::with_capacity(columns);
-            for column in 0..columns {
-                let inlines = headers.get(column).map(Vec::as_slice).unwrap_or(&[]);
-                cells.push(self.table_cell(inlines, true, props, width));
-            }
+            let cells = self.docx_table_row(headers, header_spans, columns, width, true, props);
             word_rows.push(Row {
                 props: RowProps {
                     header: true,
@@ -2983,15 +3106,12 @@ impl DocxBuilder {
                 ..Default::default()
             });
         }
-        for row in rows.iter().take(DOCX_MAX_TABLE_ROWS) {
+        for (row_index, row) in rows.iter().take(DOCX_MAX_TABLE_ROWS).enumerate() {
             if self.paragraph_budget == 0 || self.block_budget == 0 {
                 break;
             }
-            let mut cells = Vec::with_capacity(columns);
-            for column in 0..columns {
-                let inlines = row.get(column).map(Vec::as_slice).unwrap_or(&[]);
-                cells.push(self.table_cell(inlines, false, props, width));
-            }
+            let spans = row_spans.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+            let cells = self.docx_table_row(row, spans, columns, width, false, props);
             word_rows.push(Row {
                 cells,
                 ..Default::default()
@@ -3152,8 +3272,15 @@ impl DocxBuilder {
                     }
                     self.convert_blocks(children, indent + 18.0, &quote_props, depth + 1, out);
                 }
-                Block::Table { headers, rows } => {
-                    if let Some(table) = self.table(headers, rows, indent, base_props) {
+                Block::Table {
+                    headers,
+                    rows,
+                    header_spans,
+                    row_spans,
+                } => {
+                    if let Some(table) =
+                        self.table(headers, rows, header_spans, row_spans, indent, base_props)
+                    {
                         out.push(Arc::new(WordBlock::Table(table)));
                     }
                 }
@@ -3187,7 +3314,8 @@ impl DocxBuilder {
 /// inline code and code blocks use a monospace font with light shading, lists
 /// are rendered as indented text-prefixed paragraphs (not native Word list
 /// numbering), block quotes are indented italic gray paragraphs, tables use the
-/// built-in `TableGrid` style with a bold header row, and thematic breaks become
+/// built-in `TableGrid` style with a bold header row and horizontal cell spans,
+/// and thematic breaks become
 /// bottom-bordered paragraphs. Local relative PNG/JPEG images under `base_dir`
 /// are embedded as Word media (falling back to `[Image: alt]` placeholders when
 /// absent, unsafe, remote, corrupt, or over the same size/pixel caps as PDF
@@ -4091,7 +4219,7 @@ impl PptxBuilder {
                     };
                     self.convert_blocks(children, quote_ctx, depth + 1);
                 }
-                Block::Table { headers, rows } => {
+                Block::Table { headers, rows, .. } => {
                     self.emit_table(headers, rows, ctx.indent);
                 }
                 Block::Image { alt, .. } => {
@@ -4271,7 +4399,8 @@ impl PptxBuilder {
 /// thematic breaks become a `────────` paragraph, and images (both block and
 /// inline) become `[Image: alt]` placeholders. Slides split at headings and
 /// when estimated block/character/line/height limits are reached; tables use
-/// `ShapeKind::Table` with a bold header row and split across slides when tall.
+/// `ShapeKind::Table` with a bold header row (horizontal cell spans are
+/// flattened to sequential cells) and split across slides when tall.
 /// Document `title` is stored in the core properties. `base_dir` is accepted
 /// for API symmetry with PDF/DOCX export but images are always placeholders.
 /// No external tools are required; inputs and output are bounded.
@@ -4301,12 +4430,14 @@ fn cap_cell_text(text: &str) -> String {
 
 fn table_rows_capped(headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    let header_cells = headers
-        .iter()
-        .take(MAX_EXPORT_COLUMNS)
-        .map(|cell| cap_cell_text(&plain_text(cell)))
-        .collect();
-    out.push(header_cells);
+    if !headers.is_empty() {
+        let header_cells = headers
+            .iter()
+            .take(MAX_EXPORT_COLUMNS)
+            .map(|cell| cap_cell_text(&plain_text(cell)))
+            .collect();
+        out.push(header_cells);
+    }
     for row in rows {
         if out.len() >= MAX_EXPORT_ROWS {
             break;
@@ -4385,7 +4516,7 @@ fn collect_table_sheets(doc: &Document) -> Vec<(Option<String>, Vec<Vec<String>>
             Block::Heading { inlines, .. } => {
                 heading = Some(plain_text(inlines));
             }
-            Block::Table { headers, rows } => {
+            Block::Table { headers, rows, .. } => {
                 let rows = normalize_table_rows(table_rows_capped(headers, rows));
                 tables.push((heading.clone(), rows));
             }
@@ -4547,8 +4678,9 @@ fn write_zip_entry(
 /// Each top-level table becomes a worksheet named from the nearest preceding
 /// heading (sanitized for Excel: at most 31 characters, no `[]:*?/\\`, and
 /// unique names get numeric suffixes) or `SheetN` when no heading applies;
-/// nested tables inside lists or quotes are not exported. The header row of
-/// each table uses the bold style (`cellXfs` index 1), and the first row's
+/// nested tables inside lists or quotes are not exported. Horizontal cell spans
+/// are flattened to sequential cells. The header row of each table uses the
+/// bold style (`cellXfs` index 1), and the first row's
 /// cells also carry inline strings with `xml:space="preserve"`. Documents
 /// without top-level tables produce one `Sheet1` whose rows contain the text
 /// of headings, paragraphs, code lines, list items, and block quotes in
@@ -4682,7 +4814,8 @@ fn csv_row_line(row: &[String]) -> String {
 /// Each top-level table is written with its header row followed by data rows,
 /// fields quoted when they contain commas, double quotes, CR, or LF (embedded
 /// quotes doubled), records terminated by CRLF, and multiple tables separated
-/// by one empty line. Tables are capped like XLSX export (2,000 rows including
+/// by one empty line. Horizontal cell spans are flattened to sequential
+/// fields. Tables are capped like XLSX export (2,000 rows including
 /// the header, 100 columns, 32,767 characters per cell) and nested tables
 /// inside lists/quotes are ignored. Documents without top-level tables are
 /// written as single-column rows from headings, paragraphs, code lines, list

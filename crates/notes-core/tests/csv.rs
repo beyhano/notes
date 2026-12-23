@@ -3,7 +3,7 @@ use notes_core::{Block, Document, Inline, MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_c
 fn table(document: &Document) -> (&Vec<Vec<Inline>>, &Vec<Vec<Vec<Inline>>>) {
     assert_eq!(document.blocks.len(), 1, "expected one table block");
     match &document.blocks[0] {
-        Block::Table { headers, rows } => (headers, rows),
+        Block::Table { headers, rows, .. } => (headers, rows),
         other => panic!("expected table, got {other:?}"),
     }
 }

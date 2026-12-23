@@ -15,6 +15,8 @@ fn table_doc(headers: &[&str], rows: &[&[&str]]) -> Document {
             .iter()
             .map(|row| cells(row))
             .collect::<Vec<Vec<Vec<Inline>>>>(),
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
     }])
 }
 
@@ -38,7 +40,7 @@ fn parse_table(bytes: &[u8]) -> (Vec<String>, Vec<Vec<String>>) {
     let document = parse_csv(bytes).expect("parse csv");
     assert_eq!(document.blocks.len(), 1, "expected one table");
     match &document.blocks[0] {
-        Block::Table { headers, rows } => (
+        Block::Table { headers, rows, .. } => (
             headers.iter().map(|cell| plain(cell)).collect(),
             rows.iter()
                 .map(|row| row.iter().map(|cell| plain(cell)).collect())
@@ -102,11 +104,15 @@ fn multiple_tables_are_separated_by_one_empty_line() {
         Block::Table {
             headers: cells(&["h1", "h2"]),
             rows: vec![cells(&["a", "b"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Paragraph(vec![text("between tables")]),
         Block::Table {
             headers: cells(&["x"]),
             rows: vec![cells(&["y"])],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
     ]);
     let bytes = document_to_csv(&document).expect("export csv");
@@ -197,6 +203,8 @@ fn csv_caps_rows_columns_and_cell_length() {
     let tall = Document::new(vec![Block::Table {
         headers: cells(&["header"]),
         rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
     }]);
     let bytes = document_to_csv(&tall).expect("export tall csv");
     let text = decode_without_bom(&bytes);

@@ -42,7 +42,7 @@ fn collect_texts(blocks: &[Block], out: &mut Vec<String>) {
                 }
             }
             Block::BlockQuote(children) => collect_texts(children, out),
-            Block::Table { headers, rows } => {
+            Block::Table { headers, rows, .. } => {
                 for cell in headers {
                     out.push(plain(cell));
                 }
@@ -181,7 +181,7 @@ fn main() { println!("merhaba"); }
         .blocks
         .iter()
         .find_map(|block| match block {
-            Block::Table { headers, rows } => Some((headers, rows)),
+            Block::Table { headers, rows, .. } => Some((headers, rows)),
             _ => None,
         })
         .expect("table survives");
@@ -298,7 +298,7 @@ fn csv_and_xlsx_documents_export_and_parse_back() {
         .blocks
         .iter()
         .find_map(|block| match block {
-            Block::Table { headers, rows } => Some((headers, rows)),
+            Block::Table { headers, rows, .. } => Some((headers, rows)),
             _ => None,
         })
         .expect("csv table survives");
@@ -449,6 +449,8 @@ fn pathological_documents_are_capped_without_panicking() {
         Block::Table {
             headers,
             rows: vec![row],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         },
         Block::Paragraph(vec![text(&long_text)]),
         Block::CodeBlock {

@@ -42,6 +42,10 @@ pub enum Block {
     Table {
         headers: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
+        /// Horizontal spans aligned with `headers`; empty means every cell spans 1 column.
+        header_spans: Vec<u16>,
+        /// Horizontal spans for each row in `rows`; empty or missing entries mean span 1.
+        row_spans: Vec<Vec<u16>>,
     },
     Image {
         alt: String,

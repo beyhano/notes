@@ -6,7 +6,7 @@ use craft_pptx::{
     Paragraph as PptxParagraph, PhType, Placeholder, Plain as PptxPlain, Presentation, Run,
     RunProps, Shape, ShapeId, ShapeKind, Slide, SlideId, Table as PptxTable, TextBody,
 };
-use craft_wordmodel::props::NumRef;
+use craft_wordmodel::props::{NumRef, TextFrame};
 use craft_wordmodel::{
     Block as WordBlock, Cell, CharProps, Document as WordDocument, ListKind, Paragraph, Row, Table,
     para_block,
@@ -142,6 +142,8 @@ fn docx_parses_headings_runs_lists_and_tables() {
                 vec![text("A"), Inline::LineBreak, text("A2")],
                 Vec::new(),
             ]],
+            header_spans: vec![1, 1],
+            row_spans: vec![vec![1, 1]],
         }
     );
 }
@@ -280,6 +282,8 @@ fn docx_craft_path_parses_rich_document_written_by_craft_docx() {
         Block::Table {
             headers: vec![vec![text("H1")], vec![text("H2")]],
             rows: vec![vec![vec![text("A")], vec![text("B")]]],
+            header_spans: vec![1, 1],
+            row_spans: vec![vec![1, 1]],
         }
     );
 }
@@ -372,7 +376,75 @@ fn docx_nested_table_in_cell_is_flattened() {
                 text("After"),
             ]],
             rows: Vec::new(),
+            header_spans: vec![1],
+            row_spans: Vec::new(),
         }]
+    );
+}
+
+#[test]
+fn docx_craft_path_preserves_spans_and_ignores_framed_heading_styles() {
+    let mut word_doc = WordDocument::new();
+    word_doc.body.clear();
+
+    let mut table = Table::default();
+    let mut title = Cell::with_text("Section Title");
+    title.props.span = 3;
+    table.rows.push(Row {
+        cells: vec![title],
+        ..Default::default()
+    });
+    let mut value = Cell::with_text("Value");
+    value.props.span = 2;
+    table.rows.push(Row {
+        cells: vec![Cell::with_text("Label"), value],
+        ..Default::default()
+    });
+    let mut trailing_empty = Cell::with_text("");
+    trailing_empty.props.span = 3;
+    table.rows.push(Row {
+        cells: vec![trailing_empty],
+        ..Default::default()
+    });
+    word_doc.body.push(Arc::new(WordBlock::Table(table)));
+
+    let mut signature = Paragraph::with_text(
+        "Н.М.Кирьянова",
+        CharProps {
+            italic: Some(true),
+            ..Default::default()
+        },
+    );
+    signature.props.style = Some("Heading1".to_string());
+    signature.props.outline_level = Some(0);
+    signature.props.frame = Some(TextFrame {
+        h_anchor: "text".to_string(),
+        v_anchor: "text".to_string(),
+        wrap: "none".to_string(),
+        ..Default::default()
+    });
+    word_doc.body.push(para_block(signature));
+
+    let bytes = craft_docx::write(&word_doc).expect("craft-docx write");
+    assert!(
+        craft_docx::read(&bytes).is_ok(),
+        "fixture must use craft-docx path"
+    );
+    let document = parse_docx(&bytes).unwrap();
+    assert_eq!(
+        document.blocks,
+        vec![
+            Block::Table {
+                headers: Vec::new(),
+                rows: vec![
+                    vec![vec![text("Section Title")]],
+                    vec![vec![text("Label")], vec![text("Value")]],
+                ],
+                header_spans: Vec::new(),
+                row_spans: vec![vec![3], vec![1, 2]],
+            },
+            Block::Paragraph(vec![Inline::Italic(vec![text("Н.М.Кирьянова")])]),
+        ]
     );
 }
 
@@ -473,6 +545,8 @@ fn xlsx_parses_sheets_shared_strings_gaps_types_and_order() {
                 vec![text("TRUE")],
                 vec![text("2")],
             ]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
     assert_eq!(
@@ -487,6 +561,8 @@ fn xlsx_parses_sheets_shared_strings_gaps_types_and_order() {
         Block::Table {
             headers: vec![vec![text(" spaced ")]],
             rows: Vec::new(),
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
 }
@@ -587,6 +663,8 @@ fn xlsx_formats_dates_percentages_currency_and_custom_numbers() {
                 vec![text("3.14")],
                 vec![text("TRUE")],
             ]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
 }
@@ -632,6 +710,8 @@ fn xlsx_date1904_workbook_shifts_serial_dates() {
         Block::Table {
             headers: vec![vec![text("Date")]],
             rows: vec![vec![vec![text("12/23/2026")]]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
 }
@@ -662,6 +742,8 @@ fn xlsx_unknown_style_or_format_falls_back_to_general() {
         Block::Table {
             headers: vec![vec![text("V")]],
             rows: vec![vec![vec![text("42")], vec![text("3.5")]]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
 }
@@ -818,6 +900,8 @@ fn pptx_craft_path_parses_title_runs_table_and_empty_slide() {
             Block::Table {
                 headers: vec![vec![text("H1")], vec![text("H2")]],
                 rows: vec![vec![vec![text("A")], vec![text("B")]]],
+                header_spans: Vec::new(),
+                row_spans: Vec::new(),
             },
             Block::Heading {
                 level: 2,
@@ -1213,7 +1297,7 @@ fn xlsx_gridcraft_evaluates_formulas_and_cross_sheet_references() {
             inlines: vec![text("Calc")],
         }
     );
-    let Block::Table { headers, rows } = &document.blocks[1] else {
+    let Block::Table { headers, rows, .. } = &document.blocks[1] else {
         panic!("expected Calc table");
     };
     assert_eq!(cell_strings(headers), vec!["A", "B", "C", "D"]);
@@ -1237,7 +1321,7 @@ fn xlsx_gridcraft_evaluates_formulas_and_cross_sheet_references() {
             inlines: vec![text("Sheet2")],
         }
     );
-    let Block::Table { headers, rows } = &document.blocks[3] else {
+    let Block::Table { headers, rows, .. } = &document.blocks[3] else {
         panic!("expected Sheet2 table");
     };
     assert_eq!(cell_strings(headers), vec!["99"]);
@@ -1309,6 +1393,8 @@ fn xlsx_gridcraft_read_failure_falls_back_to_legacy_parser() {
                 vec![text("=1+1")],
                 vec![text("4")],
             ]],
+            header_spans: Vec::new(),
+            row_spans: Vec::new(),
         }
     );
 }
@@ -1366,7 +1452,7 @@ fn xlsx_gridcraft_conversion_caps_sheets_rows_and_columns() {
     let bytes = xlsx_multi_sheet_fixture(styles, &sheets);
     let document = parse_xlsx(&bytes).expect("capped xlsx parse");
     assert_eq!(document.blocks.len(), 100);
-    let Block::Table { headers, rows } = &document.blocks[1] else {
+    let Block::Table { headers, rows, .. } = &document.blocks[1] else {
         panic!("expected table");
     };
     assert_eq!(headers.len(), 50);

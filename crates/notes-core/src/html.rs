@@ -380,7 +380,12 @@ fn convert_table(node: &Handle) -> Block {
         rows.push(row.into_iter().map(|(_, inlines)| inlines).collect());
     }
 
-    Block::Table { headers, rows }
+    Block::Table {
+        headers,
+        rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
+    }
 }
 
 fn collect_table_rows(

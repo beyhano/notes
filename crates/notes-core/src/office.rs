@@ -14,6 +14,7 @@ use craft_pptx::{
     RunProps as PptxRunProps, Shape as PptxShape, ShapeKind as PptxShapeKind, Table as PptxTable,
     TextBody as PptxTextBody,
 };
+use craft_wordmodel::props::VMerge;
 use craft_wordmodel::section::NumFormat;
 use craft_wordmodel::{
     Block as WordBlock, Blocks as WordBlocks, CharProps as WordCharProps, Document as WordDocument,
@@ -460,7 +461,12 @@ fn parse_docx_table(table: &XmlNode) -> Option<Block> {
         return None;
     }
     let headers = rows.remove(0);
-    Some(Block::Table { headers, rows })
+    Some(Block::Table {
+        headers,
+        rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
+    })
 }
 
 fn flush_docx_list(blocks: &mut Vec<Block>, pending: &mut Option<(bool, Vec<Vec<Block>>)>) {
@@ -790,28 +796,71 @@ fn word_cell_inlines(blocks: &WordBlocks, depth: usize) -> Vec<Inline> {
 }
 
 fn word_table_block(table: &WordTable, budget: &mut usize) -> Option<Block> {
-    let mut rows = Vec::new();
+    let mut rows: Vec<(Vec<Vec<Inline>>, Vec<u16>)> = Vec::new();
     for row in &table.rows {
         if rows.len() >= MAX_DOCX_TABLE_ROWS || *budget == 0 {
             break;
         }
         let mut cells = Vec::new();
+        let mut spans = Vec::new();
         for cell in &row.cells {
             if cells.len() >= MAX_DOCX_TABLE_COLUMNS {
                 break;
             }
-            cells.push(word_cell_inlines(&cell.blocks, 0));
+            // Vertical merges are not modelled in the IR: continuation cells stay
+            // rectangular empty cells instead of repeating the merged content.
+            let inlines = if cell.props.vmerge == VMerge::Continue {
+                Vec::new()
+            } else {
+                word_cell_inlines(&cell.blocks, 0)
+            };
+            cells.push(inlines);
+            spans.push(cell.props.span.clamp(1, 50) as u16);
         }
         if !cells.is_empty() {
             *budget -= 1;
-            rows.push(cells);
+            rows.push((cells, spans));
         }
+    }
+    while rows
+        .last()
+        .is_some_and(|(cells, _)| !cells.iter().any(|cell| has_visible_content(cell)))
+    {
+        rows.pop();
     }
     if rows.is_empty() {
         return None;
     }
-    let headers = rows.remove(0);
-    Some(Block::Table { headers, rows })
+    let columns = rows
+        .iter()
+        .map(|(_, spans)| spans.iter().map(|&span| usize::from(span)).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let first_row_unit_spans = rows
+        .first()
+        .is_some_and(|(_, spans)| spans.iter().all(|&span| span == 1));
+    let first_row_matches_columns = rows
+        .first()
+        .is_some_and(|(cells, _)| cells.len() == columns);
+    let use_header = first_row_unit_spans && first_row_matches_columns && columns > 0;
+    if use_header {
+        let (headers, header_spans) = rows.remove(0);
+        let (row_cells, row_spans) = rows.into_iter().unzip();
+        Some(Block::Table {
+            headers,
+            rows: row_cells,
+            header_spans,
+            row_spans,
+        })
+    } else {
+        let (row_cells, row_spans) = rows.into_iter().unzip();
+        Some(Block::Table {
+            headers: Vec::new(),
+            rows: row_cells,
+            header_spans: Vec::new(),
+            row_spans,
+        })
+    }
 }
 
 fn convert_word_document(word_doc: &WordDocument) -> Document {
@@ -826,6 +875,14 @@ fn convert_word_document(word_doc: &WordDocument) -> Document {
             WordBlock::Para(paragraph) => {
                 let inlines = word_paragraph_inlines(paragraph);
                 if !has_visible_content(&inlines) {
+                    continue;
+                }
+                if paragraph.props.frame.is_some() {
+                    // Floating/frame-positioned text (signature lines, side notes) is never a
+                    // heading or list item even when its style carries an outline level.
+                    flush_docx_list(&mut blocks, &mut pending_list);
+                    budget -= 1;
+                    blocks.push(Block::Paragraph(inlines));
                     continue;
                 }
                 if let Some((ordered, _level)) = word_list_info(paragraph, word_doc) {
@@ -868,7 +925,9 @@ fn convert_word_document(word_doc: &WordDocument) -> Document {
 /// wordmodel document into the shared IR. If `craft-docx` cannot read the
 /// package, the legacy hand-written parser is tried as a fallback. Images,
 /// headers/footers, notes, and comments are not rendered; tracked deletions
-/// are skipped.
+/// are skipped. Horizontal cell spans are preserved, vertical merges are kept
+/// as rectangular continuation cells, and frame-positioned paragraphs remain
+/// normal paragraphs rather than headings.
 pub fn parse_docx(bytes: &[u8]) -> Result<Document> {
     match craft_docx::read(bytes) {
         Ok(word_doc) => Ok(convert_word_document(&word_doc)),
@@ -1287,7 +1346,12 @@ fn convert_gridcraft_workbook(
         });
         if !rows.is_empty() {
             let headers = rows.remove(0);
-            blocks.push(Block::Table { headers, rows });
+            blocks.push(Block::Table {
+                headers,
+                rows,
+                header_spans: Vec::new(),
+                row_spans: Vec::new(),
+            });
         }
     }
     Ok(Document { blocks })
@@ -1447,7 +1511,12 @@ fn parse_xlsx_legacy(bytes: &[u8], region: &Region) -> Result<Document> {
         });
         if !rows.is_empty() {
             let headers = rows.remove(0);
-            blocks.push(Block::Table { headers, rows });
+            blocks.push(Block::Table {
+                headers,
+                rows,
+                header_spans: Vec::new(),
+                row_spans: Vec::new(),
+            });
         }
     }
     Ok(Document { blocks })
@@ -1687,7 +1756,12 @@ fn pptx_table_block(table: &PptxTable, budget: &mut usize) -> Option<Block> {
         return None;
     }
     let headers = rows.remove(0);
-    Some(Block::Table { headers, rows })
+    Some(Block::Table {
+        headers,
+        rows,
+        header_spans: Vec::new(),
+        row_spans: Vec::new(),
+    })
 }
 
 fn convert_pptx_presentation(presentation: &PptxPresentation) -> Document {
