@@ -1,0 +1,165 @@
+# Notes — Design Document
+
+## Understanding Summary
+
+- Rust + GPUI 0.3 desktop note-taking application with a VS Code-like interface.
+- Users open a folder (workspace); notes live as real `.md` files on disk. No database.
+- File tree shows all files. `.md/.markdown` open in editor + live preview; `.html/.htm` in structural preview; `.pdf` rasterized preview; other files open as plain text.
+- UI: activity bar, sidebar file tree, tab bar, split editor/preview, status bar, search, theme selection, command palette (Ctrl+P), keyboard shortcuts.
+- Saving is explicit via Ctrl+S, with dirty indicator and unsaved-changes prompt on close.
+- Target: desktop cross-platform (Linux Wayland/X11 primary), poppler required for PDF.
+- MVP is fully local: no network, no sync, no auth. Core architecture leaves seams (backend trait, session layer) so sync/auth can be added later.
+
+## Assumptions
+
+- Single user, local, no network, no sync in MVP.
+- Markdown preview covers GFM basics: headings, paragraphs, bold/italic, lists, task lists, code blocks, links, quotes, tables, local images.
+- HTML preview is safe, static structural rendering; scripts are never executed and external resources are not loaded.
+- PDF preview is page-by-page with configurable DPI; rendered pages are cached.
+- Preview updates are debounced (~150 ms); acceptable performance up to a few thousand files.
+- No `unsafe` code in either crate; library APIs verified against Context7/source before use.
+
+## Non-Goals (MVP)
+
+- WYSIWYG markdown editing.
+- Markdown/HTML/PDF conversion or import.
+- Embedded browser / WebView.
+- Cloud sync, accounts, authentication.
+- Plugin system, file watching (manual refresh only).
+
+## Decision Log
+
+| # | Decision | Alternatives considered | Why |
+|---|----------|-------------------------|-----|
+| D1 | Cargo workspace with `notes-core` (no gpui) + `notes-app` (binary `notes`) | Single crate with module boundaries; per-format renderers | Enforces the core/UI boundary at compile time, keeps core unit-testable, enables future CLI/sync reuse. |
+| D2 | Files as source of truth in a user-chosen folder | SQLite / app-managed store; fixed default folder | Interoperable with external editors and git; matches VS Code mental model. |
+| D3 | Shared `Block`/`Inline` IR rendered by one GPUI renderer | Separate renderers per format; HTML→Markdown conversion | Consistent look and one rendering path; HTML→MD is lossy. |
+| D4 | HTML parsed with `html5ever` into IR; scripts/styles skipped; inline CSS ignored | WebView; raw source view | No embedded browser in GPUI; safe and static. |
+| D5 | PDF via `pdftoppm`/`pdfinfo` subprocess with PNG cache keyed by (path, mtime, page, dpi) | In-process pdfium | Simplest, no extra crate; poppler present on target systems; clear error if missing. |
+| D6 | Custom multiline editor on `EntityInputHandler` | External editor component; single-line input | Only viable option in GPUI 0.3 without heavy dependencies; full control. |
+| D7 | Explicit save (Ctrl+S) with atomic write (temp file + rename) | Autosave; non-atomic write | Predictable for file-based notes; atomic write avoids corruption. |
+| D8 | `WorkspaceBackend` trait with `LocalFsBackend`; no auth stubs | Direct `std::fs` calls; premature auth layer | Minimal seam for future sync/auth without YAGNI scaffolding. |
+| D9 | Paths normalized relative to workspace; `..`/outside mutations rejected | Trust user paths | Prevents accidental writes outside the opened folder. |
+| D10 | Theme and last-opened folder persisted in `~/.config/notes/config.json` | In-memory only; workspace-local config | Simple persistence of user preferences. |
+| D11 | Local relative images only; `http(s)` images shown as alt + URL | Load remote images | MVP has no network. |
+| D12 | Command palette matches file names by prefix/substring | Fuzzy matching | Simple and predictable. |
+
+## Architecture
+
+```
+notes/                      (Cargo workspace, edition 2024)
+├─ crates/
+│  ├─ notes-core/           (library — no gpui dependency)
+│  │  └─ src/{lib,workspace,document,markdown,html,pdf,search,error}.rs
+│  └─ notes-app/            (binary: `notes` — GPUI UI)
+│     └─ src/{main,app,config,editor,tree,tabs,preview,pdf_view,palette,search_ui,theme,keymap}.rs
+```
+
+- Dependency direction is one-way: `notes-app → notes-core`.
+- `notes-core` exposes synchronous APIs; the app runs them on GPUI's background executor.
+- `#![forbid(unsafe_code)]` in both crates.
+- Dependencies are added with `cargo add`; versions verified before use.
+
+## Core (`notes-core`)
+
+### Workspace and storage seam
+
+- `trait WorkspaceBackend`: `list_dir`, `read`, `write`, `create_file`, `create_dir`, `rename`, `delete`, `search`.
+- `LocalFsBackend`: `std::fs` implementation (MVP only).
+- `Workspace { root, backend: Box<dyn WorkspaceBackend> }`.
+- All paths normalized relative to the workspace root; mutations outside the root (including `..`) are rejected.
+- Future sync/auth: a remote backend implements the same trait; authentication wraps the backend as a separate session layer. No auth stubs in MVP.
+
+### Error model
+
+`CoreError` variants: `Io`, `NotFound`, `OutsideWorkspace`, `PdfToolMissing`, `Parse`, `BinaryFile`, `TooLarge`, etc. No panics/unwraps in library code; the UI maps errors to user-facing messages.
+
+### Document IR
+
+- `Document { blocks: Vec<Block> }`
+- `Block`: `Heading`, `Paragraph`, `CodeBlock { lang, code }`, `List { ordered, items }`, `BlockQuote`, `Table`, `Image`, `ThematicBreak`.
+- `Inline`: `Text`, `Bold`, `Italic`, `Strikethrough`, `Code`, `Link { text, url }`, `Image { alt, src }`, `LineBreak`.
+
+### Markdown parser
+
+`pulldown-cmark` with GFM tables and task lists → IR. Supports headings, lists, code fences, tables, quotes, links, local images.
+
+### HTML parser
+
+`html5ever` → IR. Maps `h1-h6, p, ul/ol/li, blockquote, pre/code, table, img, a, strong/em/s, hr`. `script/style/noscript/iframe` are dropped; unknown tags are transparent (children processed). Inline CSS is ignored. Static and safe.
+
+### Images
+
+Only local paths relative to the file are loaded, and only within the workspace. `http(s)://` sources are not fetched; alt text and URL are displayed.
+
+### PDF
+
+- `pdfinfo` for page count.
+- `pdftoppm -png -r <dpi> -f N -l N` renders a page.
+- Cache directory keyed by `(path, mtime, page, dpi)`; changed files re-render automatically.
+- Missing tools → `PdfToolMissing`, shown as an explanatory message in the preview pane.
+
+### Search
+
+Case-insensitive substring search across text files in the workspace; results are `path:line` with a snippet. Skips `.git`, `target`, and binary files; supports cancellation via a flag.
+
+## Preview pipeline (`notes-app`)
+
+- Markdown edits trigger parsing after a ~150 ms debounce on the background executor.
+- Requests carry a version id; stale results are discarded and never displayed.
+- One GPUI renderer renders the shared IR for both markdown and HTML.
+- Clicking a link shows the URL in the status bar; it is not opened externally in MVP.
+
+## UI Shell (`notes-app`)
+
+- **Layout**: narrow activity bar (Files, Search, Theme); sidebar (file tree or search panel); tab bar; content area; status bar.
+- **Content area**: `.md` → editor + preview split (toggleable); `.html`/`.pdf` → full-area preview; plain text → editor only.
+- **GPUI entities**: `AppShell` (workspace, tabs, active tab, theme, focus), `FileTree` (lazy-expanded nodes), `Editor` (multiline `EntityInputHandler`: cursor, selection, scroll, undo/redo, clipboard), `Preview`, `PdfView` (page images, page/zoom controls), `CommandPalette`, `SearchPanel`, `StatusBar`.
+- **File tree**: click folder to expand/collapse; click file to open; new file/folder, rename, delete; refresh affected node after operations. `.git` and `target` hidden by default.
+- **Tabs**: active highlight, dirty dot, close via × or middle click; unsaved close opens Save / Don't Save / Cancel modal.
+- **Editor**: plain text with basic line-based markdown highlighting (headings, code fences, bold/italic, links).
+- **Command palette (Ctrl+P)**: file-name prefix/substring matching plus fixed commands (Open Folder, Toggle Theme, Toggle Sidebar).
+- **Search panel**: query box, results list, click opens file at line.
+- **Theme**: light/dark palettes; settings persisted in `~/.config/notes/config.json` (theme + last-opened folder).
+- **Shortcuts**: Ctrl+S save, Ctrl+P palette, Ctrl+N new file, Ctrl+W close tab, Ctrl+Tab next tab, Ctrl+Shift+F search, Ctrl+B sidebar, Ctrl+E preview pane, Ctrl+Shift+T theme.
+- **Welcome screen**: when no folder is open, show an "Open Folder" button using GPUI's native `App::prompt_for_paths` (no extra dialog crate).
+
+## State, Concurrency, Errors, Edge Cases
+
+- `AppShell` owns top-level state; child entities own local state. Per-tab editor state is retained while switching tabs.
+- File I/O, parsing, search, and PDF rasterization run on the background executor; UI thread only updates entities.
+- Cancellation: new searches stop the previous run; stale background results are ignored via request ids.
+- Non-critical errors (unreadable file, permissions, delete failures) surface as short status-bar messages or inline warnings; no crashes. Fatal startup errors print and exit.
+- Edge cases: binary file → "not text" notice; empty file; files > 2 MB open read-only with a notice; saving to a deleted/renamed path reports an error; the same file cannot be opened in two tabs (focus existing tab); PDF page bounds; paths with `..` rejected.
+- Saving is atomic: write to a temporary file then rename. On failure the tab stays dirty and an error is shown.
+- Window close with dirty tabs shows a warning modal; `QuitMode::LastWindowClosed`.
+- Security: no `unsafe`; no script execution; no writes outside the workspace; no network calls in MVP.
+
+## Testing
+
+- `notes-core` unit tests: workspace operations on temp dirs (create/rename/delete, atomic save, path traversal rejection), markdown→IR, HTML→IR (`script/style` dropped, unknown tags transparent), search (line results, binary skip), PDF argument/cache-key pure functions.
+- `notes-app`: pure logic tests without a window (tab state/dirty, palette matching, keymap mapping, theme palettes); manual smoke tests on Linux Wayland/X11.
+- Every milestone: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`.
+
+## Milestones
+
+1. **M0**: workspace + two crate skeletons, `WorkspaceBackend`/`LocalFsBackend`, atomic save, core tests; app launches with an empty shell.
+2. **M1**: file tree, tabs, multiline editor, Ctrl+S save, status bar, theme, shortcuts, welcome screen.
+3. **M2**: shared IR, markdown parsing + live preview (debounced), HTML structural preview, local images.
+4. **M3**: search panel, command palette, config persistence, unsaved-change modals, error messages.
+5. **M4**: PDF viewing (`pdfinfo`/`pdftoppm`, page cache, zoom/page navigation, missing-tool message).
+6. **M5**: edge cases, cross-platform checks, final polish.
+
+## Implementation Notes (post-M5)
+
+- Folder picker uses GPUI's native `App::prompt_for_paths` instead of `rfd`.
+- Config JSON is hand-written (no serde dependency); malformed config falls back to defaults.
+- `WorkspaceBackend` gained `search_cancellable` (cancellation returns empty results) and `list_files` (sorted relative paths, skipping `.git`/`target`).
+- `PdfRenderer` lives in `notes-core::pdf`: `page_count` via `pdfinfo`, `render_page` via `pdftoppm`, FNV-1a cache keys over absolute path + mtime + page + clamped DPI, atomic PNG rename, DPI clamped to 50–600 (default 150).
+- `Editor` supports a read-only mode; files over 2 MiB (up to a 16 MiB hard limit) open read-only with a status notice.
+- Save checks that the target still exists and reports an error for externally deleted/renamed files instead of recreating them.
+- Markdown parsing is debounced (150 ms) on the background executor; HTML is parsed when opened. Search debounce is 200 ms; palette results are capped at 50 rows.
+- Preview link clicks show the URL in the status bar; PDF page/zoom controls are mouse-driven toolbar buttons.
+- External links are not opened in a browser; remote images are never fetched.
+- `unicode-segmentation` is used for editor cursor movement; no other extra GUI crates were added.
+
