@@ -24,4 +24,5 @@ pulldown-cmark = "0.13.6"
 quick-xml = "0.43.0"
 subsetter = "0.2.6"
 ttf-parser = "0.25.1"
+wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "c2505f8a8c3a44487e91463ef76d77134bc4fff4" }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

@@ -1,12 +1,13 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_wordmodel::{CharProps, Document as WordDocument, Paragraph, para_block};
 use notes_core::{
-    CoreError, convert_office_to_pdf, convert_office_to_pdf_with_tool,
-    office_visual_preview_available, page_count,
+    CoreError, convert_docx_to_pdf_with_wordcraft, convert_office_to_pdf,
+    convert_office_to_pdf_with_tool, page_count,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +54,31 @@ fn pdf_header(path: &Path) -> Vec<u8> {
     bytes.into_iter().take(5).collect()
 }
 
+fn libreoffice_executable() -> Option<&'static str> {
+    ["soffice", "libreoffice"].into_iter().find(|tool| {
+        Command::new(tool)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+fn pdf_text(path: &Path) -> Option<String> {
+    let output = Command::new("pdftotext")
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[test]
 fn rejects_unsupported_extension_and_missing_source_without_libreoffice() {
     let temp = TempDir::new("reject");
@@ -87,16 +113,17 @@ fn reports_missing_tool_with_explicit_executable_name() {
 
 #[test]
 fn converts_docx_to_cached_pdf_and_reconverts_changed_source() {
-    if !office_visual_preview_available() {
+    let Some(tool) = libreoffice_executable() else {
         eprintln!("skipping LibreOffice conversion test: soffice/libreoffice not available");
         return;
-    }
+    };
     let temp = TempDir::new("convert");
     let cache = temp.path.join("cache");
     let source = temp.path.join("sample.docx");
     write_docx_fixture(&source, "Visual preview test document");
 
-    let first = convert_office_to_pdf(&source, &cache).expect("convert docx");
+    let first = convert_office_to_pdf_with_tool(&source, &cache, tool)
+        .expect("convert docx with LibreOffice");
     assert!(first.is_file(), "converted cache PDF should exist");
     assert_eq!(pdf_header(&first), b"%PDF-");
     assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("pdf"));
@@ -107,7 +134,7 @@ fn converts_docx_to_cached_pdf_and_reconverts_changed_source() {
         .expect("metadata")
         .modified()
         .expect("mtime");
-    let second = convert_office_to_pdf(&source, &cache).expect("cache hit");
+    let second = convert_office_to_pdf_with_tool(&source, &cache, tool).expect("cache hit");
     assert_eq!(second, first, "unchanged source should reuse cached PDF");
     let mtime_after = fs::metadata(&second)
         .expect("metadata")
@@ -141,7 +168,8 @@ fn converts_docx_to_cached_pdf_and_reconverts_changed_source() {
         &source,
         "Changed visual preview test document with more text",
     );
-    let changed = convert_office_to_pdf(&source, &cache).expect("reconvert changed docx");
+    let changed =
+        convert_office_to_pdf_with_tool(&source, &cache, tool).expect("reconvert changed docx");
     assert_ne!(
         changed, first,
         "changed source must produce a new cache key"
@@ -149,6 +177,73 @@ fn converts_docx_to_cached_pdf_and_reconverts_changed_source() {
     assert!(changed.is_file());
     assert_eq!(pdf_header(&changed), b"%PDF-");
     assert!(page_count(&changed).expect("page count") > 0);
+}
+
+#[test]
+fn wordcraft_converts_docx_without_libreoffice_and_caches() {
+    let temp = TempDir::new("wordcraft");
+    let cache = temp.path.join("cache");
+    let source = temp.path.join("wordcraft-sample.docx");
+    let needle = "WordCraft visual preview verification 4242";
+    write_docx_fixture(&source, needle);
+
+    let first = convert_docx_to_pdf_with_wordcraft(&source, &cache)
+        .expect("convert docx with bundled WordCraft");
+    assert!(first.is_file(), "converted cache PDF should exist");
+    assert_eq!(pdf_header(&first), b"%PDF-");
+    assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("pdf"));
+    assert!(
+        fs::metadata(&first).expect("metadata").len() > 1000,
+        "rendered PDF should not be empty"
+    );
+    if let Some(text) = pdf_text(&first) {
+        assert!(
+            text.contains(needle),
+            "expected {needle:?} in extracted PDF text: {text:?}"
+        );
+    }
+
+    let mtime_before = fs::metadata(&first)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let via_office = convert_office_to_pdf(&source, &cache).expect("WordCraft priority path");
+    assert_eq!(
+        via_office, first,
+        "convert_office_to_pdf should use the WordCraft cache entry for DOCX"
+    );
+    let mtime_after = fs::metadata(&via_office)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    assert_eq!(mtime_after, mtime_before, "cache hit must not rewrite PDF");
+    let cached =
+        convert_docx_to_pdf_with_wordcraft(&source, &cache).expect("direct WordCraft cache hit");
+    assert_eq!(cached, first);
+
+    let leftovers: Vec<String> = fs::read_dir(&cache)
+        .expect("read cache dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("tmp-office-") || name.starts_with(".tmp-office-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files remained: {leftovers:?}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_docx_fixture(
+        &source,
+        "Changed WordCraft visual preview document with more text",
+    );
+    let changed = convert_office_to_pdf(&source, &cache).expect("reconvert changed docx");
+    assert_ne!(
+        changed, first,
+        "changed source must produce a new cache key"
+    );
+    assert!(changed.is_file());
+    assert_eq!(pdf_header(&changed), b"%PDF-");
 }
 
 #[test]
@@ -161,5 +256,14 @@ fn garbage_docx_fails_cleanly() {
     assert!(
         matches!(err, CoreError::Parse(_)),
         "unexpected error: {err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("WordCraft"),
+        "missing WordCraft reason: {message}"
+    );
+    assert!(
+        message.contains("LibreOffice"),
+        "missing LibreOffice reason: {message}"
     );
 }
