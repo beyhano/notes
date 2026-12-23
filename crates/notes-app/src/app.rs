@@ -140,6 +140,14 @@ fn supports_office_visual_preview(kind: FileKind) -> bool {
     matches!(kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx)
 }
 
+fn office_visual_request_label_key(pending: bool) -> TextKey {
+    if pending {
+        TextKey::OfficeVisualRendering
+    } else {
+        TextKey::OfficeVisualPreview
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Modal {
     NewFile {
@@ -613,6 +621,7 @@ impl AppShell {
             let selected = path.clone();
             self.tree
                 .update(cx, |tree, cx| tree.set_selected(Some(selected), cx));
+            self.reset_office_visual_for_navigation(cx);
             self.update_preview_for_active_tab(cx);
             self.restore_focus(window, cx);
             cx.notify();
@@ -690,6 +699,7 @@ impl AppShell {
         }
 
         self.last_error = None;
+        self.reset_office_visual_for_navigation(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
         cx.notify();
@@ -744,6 +754,12 @@ impl AppShell {
         self.office_visual_pending = None;
     }
 
+    fn reset_office_visual_for_navigation(&mut self, cx: &mut Context<Self>) {
+        self.reset_office_visual();
+        self.office_visual_unavailable = None;
+        self.clear_pdf_view(cx);
+    }
+
     fn start_office_visual_conversion(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !supports_office_visual_preview(FileKind::from_path(&path)) {
             return;
@@ -761,9 +777,7 @@ impl AppShell {
         if self.office_visual_pending.as_deref() == Some(path.as_path()) {
             return;
         }
-        if self.office_visual_unavailable.as_deref() == Some(path.as_path()) {
-            return;
-        }
+        self.office_visual_unavailable = None;
         self.office_visual_generation = self.office_visual_generation.wrapping_add(1);
         let generation = self.office_visual_generation;
         self.office_visual_pending = Some(path.clone());
@@ -991,9 +1005,6 @@ impl AppShell {
                     self.clear_pdf_view(cx);
                 }
                 self.load_office_preview(tab.path.clone(), tab.kind, cx);
-                if !visual_active {
-                    self.start_office_visual_conversion(tab.path.clone(), cx);
-                }
             }
             FileKind::Csv => {
                 self.reset_office_visual();
@@ -1608,6 +1619,7 @@ impl AppShell {
         self.active_tab = Some(index);
         self.context_menu = None;
         self.sync_tree_selection(cx);
+        self.reset_office_visual_for_navigation(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
         cx.notify();
@@ -1623,6 +1635,7 @@ impl AppShell {
         self.cleanup_tab_state(&path);
         self.sync_tree_selection(cx);
         if was_active {
+            self.reset_office_visual_for_navigation(cx);
             self.update_preview_for_active_tab(cx);
         }
         self.restore_focus(window, cx);
@@ -1699,6 +1712,7 @@ impl AppShell {
         }
         self.sync_tree_selection(cx);
         if closes_active {
+            self.reset_office_visual_for_navigation(cx);
             self.update_preview_for_active_tab(cx);
         }
         self.restore_focus(window, cx);
@@ -3464,10 +3478,63 @@ impl AppShell {
         }
     }
 
+    fn on_office_visual_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .filter(|tab| supports_office_visual_preview(tab.kind))
+            .map(|tab| tab.path.clone())
+        else {
+            return;
+        };
+        if self.office_visual_pending.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        if self
+            .office_visual
+            .as_ref()
+            .is_some_and(|visual| visual.source == path)
+        {
+            return;
+        }
+        self.office_visual_unavailable = None;
+        self.start_office_visual_conversion(path, cx);
+        cx.notify();
+    }
+
+    fn on_office_structural_click(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if !supports_office_visual_preview(tab.kind) {
+            return;
+        }
+        self.reset_office_visual();
+        self.office_visual_unavailable = None;
+        self.clear_pdf_view(cx);
+        self.load_office_preview(tab.path, tab.kind, cx);
+        cx.notify();
+    }
+
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = tabs::next_tab(&self.tabs, self.active_tab);
         self.context_menu = None;
         self.sync_tree_selection(cx);
+        self.reset_office_visual_for_navigation(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
         cx.notify();
@@ -3477,6 +3544,7 @@ impl AppShell {
         self.active_tab = tabs::prev_tab(&self.tabs, self.active_tab);
         self.context_menu = None;
         self.sync_tree_selection(cx);
+        self.reset_office_visual_for_navigation(cx);
         self.update_preview_for_active_tab(cx);
         self.restore_focus(window, cx);
         cx.notify();
@@ -4627,6 +4695,39 @@ fn format_button(
         }))
 }
 
+fn office_preview_button(
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let button = div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(if enabled {
+            theme.hover_bg
+        } else {
+            theme.sidebar_bg
+        })
+        .text_color(if enabled {
+            theme.text
+        } else {
+            theme.muted_text
+        })
+        .child(label);
+    button.when(enabled, move |element| {
+        element
+            .cursor_pointer()
+            .hover(move |style| style.bg(theme.selection))
+            .on_click(on_click)
+    })
+}
+
 fn sync_status_message(language: Language, status: &SyncStatus) -> String {
     if !status.is_repo {
         return tr(language, TextKey::SyncStatusNotRepo).to_string();
@@ -5097,7 +5198,7 @@ impl Render for AppShell {
                         .as_ref()
                         .map(|visual| visual.source.as_path()),
                 );
-                if tab.kind == FileKind::Pdf || show_office_visual {
+                if tab.kind == FileKind::Pdf {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()
@@ -5105,14 +5206,84 @@ impl Render for AppShell {
                             .w_full()
                             .child(self.pdf_view.clone()),
                     )
-                } else if matches!(
-                    tab.kind,
-                    FileKind::Html
-                        | FileKind::Docx
-                        | FileKind::Xlsx
-                        | FileKind::Pptx
-                        | FileKind::Csv
-                ) {
+                } else if show_office_visual {
+                    let structural_label =
+                        tr(self.language, TextKey::OfficeVisualStructural).to_string();
+                    content_base
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("office-structural-bar")
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .bg(theme.sidebar_bg)
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .child(office_preview_button(
+                                    "office-structural-toggle",
+                                    structural_label,
+                                    true,
+                                    theme,
+                                    cx.listener(Self::on_office_structural_click),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .child(self.pdf_view.clone()),
+                        )
+                } else if matches!(tab.kind, FileKind::Docx | FileKind::Xlsx | FileKind::Pptx) {
+                    let visual_pending =
+                        self.office_visual_pending.as_deref() == Some(tab.path.as_path());
+                    let visual_unavailable = !visual_pending
+                        && self.office_visual_unavailable.as_deref() == Some(tab.path.as_path());
+                    let visual_label = tr(
+                        self.language,
+                        office_visual_request_label_key(visual_pending),
+                    )
+                    .to_string();
+                    let visual_bar = div()
+                        .id("office-visual-bar")
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .bg(theme.sidebar_bg)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(office_preview_button(
+                            "office-visual-toggle",
+                            visual_label,
+                            !visual_pending,
+                            theme,
+                            cx.listener(Self::on_office_visual_click),
+                        ))
+                        .children(visual_unavailable.then(|| {
+                            div()
+                                .text_color(theme.muted_text)
+                                .child(tr(self.language, TextKey::OfficeVisualFallback))
+                        }));
+                    content_base.flex().flex_col().child(visual_bar).child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(self.preview.clone()),
+                    )
+                } else if matches!(tab.kind, FileKind::Html | FileKind::Csv) {
                     content_base.flex().flex_col().child(
                         div()
                             .flex_1()
@@ -5516,6 +5687,42 @@ mod tests {
         assert!(supports_office_visual_preview(FileKind::Pptx));
         assert!(!supports_office_visual_preview(FileKind::Csv));
         assert!(!supports_office_visual_preview(FileKind::Pdf));
+    }
+
+    #[test]
+    fn office_visual_button_labels_are_explicit_and_localized() {
+        assert_eq!(
+            office_visual_request_label_key(false),
+            TextKey::OfficeVisualPreview
+        );
+        assert_eq!(
+            office_visual_request_label_key(true),
+            TextKey::OfficeVisualRendering
+        );
+        assert_eq!(
+            tr(Language::English, TextKey::OfficeVisualPreview),
+            "Visual Preview"
+        );
+        assert_eq!(
+            tr(Language::Turkish, TextKey::OfficeVisualPreview),
+            "Görsel Önizleme"
+        );
+        assert_eq!(
+            tr(Language::German, TextKey::OfficeVisualPreview),
+            "Visuelle Vorschau"
+        );
+        assert_eq!(
+            tr(Language::English, TextKey::OfficeVisualStructural),
+            "Structural Preview"
+        );
+        assert_eq!(
+            tr(Language::Turkish, TextKey::OfficeVisualStructural),
+            "Yapısal Önizleme"
+        );
+        assert_eq!(
+            tr(Language::German, TextKey::OfficeVisualStructural),
+            "Strukturvorschau"
+        );
     }
 
     #[test]
