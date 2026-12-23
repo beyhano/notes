@@ -14,17 +14,19 @@ pub enum PaletteAction {
     TogglePreview,
     ExportActivePdf,
     ExportActiveDocx,
+    ExportActivePptx,
     SetLanguage(Language),
 }
 
 impl PaletteAction {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::OpenFolder,
         Self::ToggleTheme,
         Self::ToggleSidebar,
         Self::TogglePreview,
         Self::ExportActivePdf,
         Self::ExportActiveDocx,
+        Self::ExportActivePptx,
         Self::SetLanguage(Language::English),
         Self::SetLanguage(Language::Turkish),
         Self::SetLanguage(Language::German),
@@ -38,6 +40,7 @@ impl PaletteAction {
             Self::TogglePreview => tr(language, TextKey::TogglePreview).to_string(),
             Self::ExportActivePdf => tr(language, TextKey::CommandExportActivePdf).to_string(),
             Self::ExportActiveDocx => tr(language, TextKey::CommandExportActiveDocx).to_string(),
+            Self::ExportActivePptx => tr(language, TextKey::CommandExportActivePptx).to_string(),
             Self::SetLanguage(target) => tr_args(
                 language,
                 TextKey::CommandSetLanguage,
@@ -155,12 +158,13 @@ mod tests {
     #[test]
     fn empty_query_lists_commands_then_sorted_files() {
         let items = filter_palette(Language::English, "", &files());
-        assert_eq!(items.len(), 13);
+        assert_eq!(items.len(), 14);
         assert_eq!(
-            &items[..9],
+            &items[..10],
             &[
                 PaletteItem::Command(PaletteAction::ExportActiveDocx),
                 PaletteItem::Command(PaletteAction::ExportActivePdf),
+                PaletteItem::Command(PaletteAction::ExportActivePptx),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::German)),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::English)),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::Turkish)),
@@ -170,7 +174,7 @@ mod tests {
                 PaletteItem::Command(PaletteAction::ToggleTheme),
             ]
         );
-        let file_titles: Vec<String> = items[9..]
+        let file_titles: Vec<String> = items[10..]
             .iter()
             .map(|item| item.title(Language::English))
             .collect();
@@ -228,11 +232,16 @@ mod tests {
             vec![
                 PaletteItem::Command(PaletteAction::ExportActiveDocx),
                 PaletteItem::Command(PaletteAction::ExportActivePdf),
+                PaletteItem::Command(PaletteAction::ExportActivePptx),
             ]
         );
         assert_eq!(
             filter_palette(Language::English, "docx", &files()),
             vec![PaletteItem::Command(PaletteAction::ExportActiveDocx)]
+        );
+        assert_eq!(
+            filter_palette(Language::English, "pptx", &files()),
+            vec![PaletteItem::Command(PaletteAction::ExportActivePptx)]
         );
     }
 

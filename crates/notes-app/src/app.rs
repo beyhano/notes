@@ -18,8 +18,8 @@ use gpui::{
 };
 use notes_core::{
     Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace, document_to_docx,
-    document_to_pdf_with_options, parse_csv, parse_docx, parse_html, parse_markdown, parse_pptx,
-    parse_xlsx_with_region, xlsx_region_for_language,
+    document_to_pdf_with_options, document_to_pptx, parse_csv, parse_docx, parse_html,
+    parse_markdown, parse_pptx, parse_xlsx_with_region, xlsx_region_for_language,
 };
 
 use crate::config::{
@@ -1200,6 +1200,15 @@ impl AppShell {
                         cx.notify();
                     }
                 }
+                PaletteAction::ExportActivePptx => {
+                    if let Some(path) = self.active_path() {
+                        self.start_export_pptx(path, window, cx);
+                    } else {
+                        self.last_error =
+                            Some(tr(self.language, TextKey::NoFileIsOpen).to_string());
+                        cx.notify();
+                    }
+                }
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
@@ -1272,6 +1281,10 @@ impl AppShell {
 
     fn start_export_docx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.start_export(path, ExportFormat::Docx, window, cx);
+    }
+
+    fn start_export_pptx(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_export(path, ExportFormat::Pptx, window, cx);
     }
 
     fn start_export(
@@ -1357,6 +1370,11 @@ impl AppShell {
                             document_to_pdf_with_options(&document, title.as_deref(), &options)
                         }
                         ExportFormat::Docx => document_to_docx(
+                            &document,
+                            title.as_deref(),
+                            options.base_dir.as_deref(),
+                        ),
+                        ExportFormat::Pptx => document_to_pptx(
                             &document,
                             title.as_deref(),
                             options.base_dir.as_deref(),
@@ -2049,6 +2067,9 @@ impl AppShell {
             ContextAction::ExportDocx => {
                 self.start_export_docx(primary, window, cx);
             }
+            ContextAction::ExportPptx => {
+                self.start_export_pptx(primary, window, cx);
+            }
             ContextAction::Open => {
                 if is_dir {
                     if let Some(workspace) = self.workspace.as_ref() {
@@ -2171,6 +2192,9 @@ impl AppShell {
             }
             ContextAction::ExportDocx => {
                 self.start_export_docx(path, window, cx);
+            }
+            ContextAction::ExportPptx => {
+                self.start_export_pptx(path, window, cx);
             }
             ContextAction::CopyPath => {
                 let path_text = path.display().to_string();
@@ -4248,6 +4272,7 @@ fn plain_text_document(content: &str) -> Document {
 enum ExportFormat {
     Pdf,
     Docx,
+    Pptx,
 }
 
 impl ExportFormat {
@@ -4255,6 +4280,7 @@ impl ExportFormat {
         match self {
             Self::Pdf => "pdf",
             Self::Docx => "docx",
+            Self::Pptx => "pptx",
         }
     }
 
@@ -4262,6 +4288,7 @@ impl ExportFormat {
         match self {
             Self::Pdf => TextKey::ExportFailed,
             Self::Docx => TextKey::ExportDocxFailed,
+            Self::Pptx => TextKey::ExportPptxFailed,
         }
     }
 
@@ -4269,6 +4296,7 @@ impl ExportFormat {
         match self {
             Self::Pdf => TextKey::ExportUnsupported,
             Self::Docx => TextKey::ExportDocxUnsupported,
+            Self::Pptx => TextKey::ExportPptxUnsupported,
         }
     }
 
@@ -5062,6 +5090,10 @@ mod tests {
             "todo.docx"
         );
         assert_eq!(
+            ExportFormat::Pptx.suggested_name(Path::new("notes/todo.md")),
+            "todo.pptx"
+        );
+        assert_eq!(
             ExportFormat::Pdf.ensure_extension(PathBuf::from("/tmp/out")),
             PathBuf::from("/tmp/out.pdf")
         );
@@ -5084,6 +5116,18 @@ mod tests {
         assert_eq!(
             ExportFormat::Docx.ensure_extension(PathBuf::from("/tmp/out.txt")),
             PathBuf::from("/tmp/out.txt.docx")
+        );
+        assert_eq!(
+            ExportFormat::Pptx.ensure_extension(PathBuf::from("/tmp/out")),
+            PathBuf::from("/tmp/out.pptx")
+        );
+        assert_eq!(
+            ExportFormat::Pptx.ensure_extension(PathBuf::from("/tmp/out.PPTX")),
+            PathBuf::from("/tmp/out.PPTX")
+        );
+        assert_eq!(
+            ExportFormat::Pptx.ensure_extension(PathBuf::from("/tmp/out.txt")),
+            PathBuf::from("/tmp/out.txt.pptx")
         );
     }
 

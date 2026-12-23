@@ -33,6 +33,7 @@ pub enum ContextAction {
     CloseAll,
     ExportPdf,
     ExportDocx,
+    ExportPptx,
     Cut,
     Copy,
     Paste,
@@ -121,6 +122,10 @@ pub fn tree_menu_items(
                 tr(language, TextKey::ExportDocx),
                 ContextAction::ExportDocx,
             ));
+            items.push(menu_item(
+                tr(language, TextKey::ExportPptx),
+                ContextAction::ExportPptx,
+            ));
         }
         items.extend([
             separated(menu_item(
@@ -192,6 +197,10 @@ pub fn tab_menu_items(language: Language, exportable: bool) -> Vec<ContextMenuIt
         items.push(menu_item(
             tr(language, TextKey::ExportDocx),
             ContextAction::ExportDocx,
+        ));
+        items.push(menu_item(
+            tr(language, TextKey::ExportPptx),
+            ContextAction::ExportPptx,
         ));
     }
     items.push(separated(menu_item(
@@ -359,6 +368,7 @@ mod tests {
                 ContextAction::Open,
                 ContextAction::ExportPdf,
                 ContextAction::ExportDocx,
+                ContextAction::ExportPptx,
                 ContextAction::NewFile,
                 ContextAction::NewFolder,
                 ContextAction::Rename,
@@ -373,11 +383,13 @@ mod tests {
         assert_eq!(items[0].label, "Open");
         assert_eq!(items[1].label, "Export as PDF…");
         assert_eq!(items[2].label, "Export as DOCX…");
+        assert_eq!(items[3].label, "Export as PPTX…");
         let turkish = tree_menu_items(Language::Turkish, &selection, false, true, true);
         assert_eq!(turkish[0].label, "Aç");
         assert_eq!(turkish[1].label, "PDF olarak dışa aktar…");
         assert_eq!(turkish[2].label, "DOCX olarak dışa aktar…");
-        assert_eq!(turkish[3].label, "Yeni Dosya");
+        assert_eq!(turkish[3].label, "PPTX olarak dışa aktar…");
+        assert_eq!(turkish[4].label, "Yeni Dosya");
         let delete = items
             .iter()
             .find(|item| item.action == ContextAction::Delete)
@@ -393,7 +405,7 @@ mod tests {
         assert_eq!(items[0].label, "Toggle");
         assert!(!items.iter().any(|item| matches!(
             item.action,
-            ContextAction::ExportPdf | ContextAction::ExportDocx
+            ContextAction::ExportPdf | ContextAction::ExportDocx | ContextAction::ExportPptx
         )));
         assert_eq!(items[0].action, ContextAction::Open);
         assert!(
@@ -493,6 +505,7 @@ mod tests {
                 ContextAction::CloseAll,
                 ContextAction::ExportPdf,
                 ContextAction::ExportDocx,
+                ContextAction::ExportPptx,
                 ContextAction::CopyPath,
                 ContextAction::CopyName,
             ]
@@ -513,6 +526,12 @@ mod tests {
         assert!(
             items
                 .iter()
+                .find(|item| item.action == ContextAction::ExportPptx)
+                .is_some_and(|item| !item.separator_before && item.label == "Export as PPTX…")
+        );
+        assert!(
+            items
+                .iter()
                 .find(|item| item.action == ContextAction::CopyPath)
                 .is_some_and(|item| item.separator_before)
         );
@@ -526,7 +545,7 @@ mod tests {
         let pdf_items = tab_menu_items(Language::English, false);
         assert!(!pdf_items.iter().any(|item| matches!(
             item.action,
-            ContextAction::ExportPdf | ContextAction::ExportDocx
+            ContextAction::ExportPdf | ContextAction::ExportDocx | ContextAction::ExportPptx
         )));
         let pdf_target = ContextTarget::Tab {
             path: PathBuf::from("doc.pdf"),

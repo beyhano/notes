@@ -13,6 +13,19 @@ use std::io::{Cursor, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_pptx::table::Row as PptxRow;
+use craft_pptx::text::{
+    Action as PptxAction, Align as PptxAlign, Anchor as PptxAnchor, BodyProps as PptxBodyProps,
+    Hyperlink as PptxHyperlink, ParaProps as PptxParaProps, RunKind as PptxRunKind,
+    Spacing as PptxSpacing, Strike as PptxStrike,
+};
+use craft_pptx::{
+    Cell as PptxCell, ColorRef as PptxColorRef, Defaults as _, Fill as PptxFill, LayoutId,
+    Paragraph as PptxParagraph, PhType, Placeholder as PptxPlaceholder, Plain as PptxPlain,
+    Presentation as PptxPresentation, Rgba as PptxRgba, Run as PptxRun, RunProps as PptxRunProps,
+    Shape as PptxShape, ShapeId as PptxShapeId, ShapeKind as PptxShapeKind, Slide as PptxSlide,
+    SlideId, Table as PptxTable, TextBody as PptxTextBody, Xfrm as PptxXfrm,
+};
 use craft_wordmodel::props::{Border, Borders, LineSpacing, RowProps, TableProps, Underline};
 use craft_wordmodel::{
     Block as WordBlock, Cell, CharProps, Document as WordDocument, InlineObject, ParaProps,
@@ -2577,7 +2590,7 @@ fn docx_heading_size(level: u8) -> f32 {
     }
 }
 
-fn docx_clean_title(title: &str) -> Option<String> {
+fn clean_title(title: &str) -> Option<String> {
     let clean: String = title
         .chars()
         .filter(|ch| !ch.is_control())
@@ -2587,7 +2600,7 @@ fn docx_clean_title(title: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
-fn docx_clean_link(url: &str) -> Option<String> {
+fn clean_link(url: &str) -> Option<String> {
     let clean: String = url
         .trim()
         .chars()
@@ -2674,7 +2687,7 @@ struct DocxList<'a> {
 impl DocxBuilder {
     fn new(title: Option<&str>, base_dir: Option<&Path>) -> Self {
         let mut doc = WordDocument::new();
-        if let Some(title) = title.and_then(docx_clean_title) {
+        if let Some(title) = title.and_then(clean_title) {
             doc.core.title = title;
         }
         let base_dir = base_dir.map(Path::to_path_buf);
@@ -2738,7 +2751,7 @@ impl DocxBuilder {
                 }
                 Inline::Link { text, url } => {
                     let mut nested = props.clone();
-                    if let Some(link) = docx_clean_link(url) {
+                    if let Some(link) = clean_link(url) {
                         nested.link = Some(link);
                         nested.color = Some(TextColor::Rgb(DOCX_LINK_COLOR));
                         nested.underline = Some(Underline::Single);
@@ -3185,4 +3198,1087 @@ pub fn document_to_docx(
     base_dir: Option<&Path>,
 ) -> Result<Vec<u8>> {
     DocxBuilder::new(title, base_dir).convert_blocks_for(doc)
+}
+
+// ---------------------------------------------------------------------------
+// PPTX export
+// ---------------------------------------------------------------------------
+
+const PPTX_CODE_FONT: &str = "Consolas";
+const PPTX_SLIDE_WIDTH: f64 = 960.0;
+const PPTX_SLIDE_HEIGHT: f64 = 540.0;
+const PPTX_MARGIN_X: f64 = 48.0;
+const PPTX_CONTENT_WIDTH: f64 = PPTX_SLIDE_WIDTH - 2.0 * PPTX_MARGIN_X;
+const PPTX_TITLE_Y: f64 = 28.0;
+const PPTX_TITLE_HEIGHT: f64 = 64.0;
+const PPTX_TITLE_SIZE: f64 = 30.0;
+const PPTX_BODY_TOP: f64 = 108.0;
+const PPTX_BODY_TOP_NO_TITLE: f64 = 48.0;
+const PPTX_BODY_BOTTOM_MARGIN: f64 = 36.0;
+const PPTX_BODY_HEIGHT: f64 = PPTX_SLIDE_HEIGHT - PPTX_BODY_TOP - PPTX_BODY_BOTTOM_MARGIN;
+const PPTX_BODY_HEIGHT_NO_TITLE: f64 =
+    PPTX_SLIDE_HEIGHT - PPTX_BODY_TOP_NO_TITLE - PPTX_BODY_BOTTOM_MARGIN;
+const PPTX_BODY_FONT_SIZE: f64 = 18.0;
+const PPTX_LINE_HEIGHT_SCALE: f64 = 1.25;
+const PPTX_BODY_SPACE_AFTER: f64 = 4.0;
+const PPTX_CODE_FONT_SIZE: f64 = 12.0;
+const PPTX_TABLE_FONT_SIZE: f64 = 12.0;
+const PPTX_TABLE_ROW_MIN_HEIGHT: f64 = 28.0;
+const PPTX_TABLE_ROW_MAX_HEIGHT: f64 = 96.0;
+const PPTX_TABLE_CHUNK_HEIGHT: f64 = 360.0;
+const PPTX_ITEM_GAP: f64 = 8.0;
+const PPTX_LIST_INDENT: f64 = 24.0;
+const PPTX_QUOTE_INDENT: f64 = 24.0;
+const PPTX_MAX_BLOCKS_PER_SLIDE: usize = 12;
+const PPTX_MAX_CHARS_PER_SLIDE: usize = 1800;
+const PPTX_MAX_LINES_PER_SLIDE: usize = 18;
+const PPTX_MAX_SLIDES: usize = 500;
+const PPTX_MAX_TABLE_ROWS: usize = 2_000;
+const PPTX_MAX_TABLE_ROWS_PER_SHAPE: usize = 25;
+const PPTX_MAX_TABLE_COLUMNS: usize = 12;
+const PPTX_MAX_CELL_CHARS: usize = 500;
+const PPTX_MAX_TITLE_CHARS: usize = 120;
+const PPTX_MAX_CODE_CHARS: usize = 40_000;
+const PPTX_MAX_CODE_LINES: usize = 500;
+const PPTX_MAX_CODE_LINE_CHARS: usize = 96;
+
+const PPTX_TEXT_RGB: (u8, u8, u8) = (26, 26, 31);
+const PPTX_HEADING_RGB: (u8, u8, u8) = (13, 18, 28);
+const PPTX_LINK_RGB: (u8, u8, u8) = (13, 64, 166);
+const PPTX_MUTED_RGB: (u8, u8, u8) = (107, 112, 120);
+const PPTX_QUOTE_RGB: (u8, u8, u8) = (80, 82, 88);
+const PPTX_CODE_RGB: (u8, u8, u8) = (30, 30, 36);
+
+#[derive(Clone)]
+struct PptxRunStyle {
+    size: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    strike: bool,
+    font: Option<String>,
+    color: Option<(u8, u8, u8)>,
+    link: Option<String>,
+}
+
+impl PptxRunStyle {
+    fn new(size: f64, bold: bool, italic: bool, color: (u8, u8, u8)) -> Self {
+        Self {
+            size: Some(size),
+            bold: bold.then_some(true),
+            italic: italic.then_some(true),
+            strike: false,
+            font: None,
+            color: Some(color),
+            link: None,
+        }
+    }
+
+    fn run_props(&self) -> PptxRunProps {
+        let link = self
+            .link
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .map(|url| PptxHyperlink {
+                action: PptxAction::Url {
+                    url: url.to_string(),
+                },
+                tooltip: String::new(),
+                highlight_click: false,
+                sound: None,
+                stop_sound: false,
+                zoom_return: None,
+            });
+        PptxRunProps {
+            font: self.font.clone(),
+            size: self.size,
+            bold: self.bold,
+            italic: self.italic,
+            strike: self.strike.then_some(PptxStrike::Single),
+            fill: self
+                .color
+                .map(|(r, g, b)| PptxFill::solid(PptxColorRef::rgb(PptxRgba::rgb(r, g, b)))),
+            link,
+            ..Default::default()
+        }
+    }
+}
+
+fn pptx_paragraph_props(
+    indent: f64,
+    space_after: f64,
+    align: Option<PptxAlign>,
+    hanging: bool,
+) -> PptxParaProps {
+    let (margin_left, first_indent) = if hanging {
+        (Some(indent + PPTX_LIST_INDENT), Some(-PPTX_LIST_INDENT))
+    } else if indent > 0.0 {
+        (Some(indent), None)
+    } else {
+        (None, None)
+    };
+    PptxParaProps {
+        margin_left,
+        indent: first_indent,
+        align,
+        space_after: Some(PptxSpacing::Pts(space_after.max(0.0))),
+        ..Default::default()
+    }
+}
+
+fn pptx_text_body(paragraphs: Vec<PptxParagraph>) -> PptxTextBody {
+    PptxTextBody {
+        body: PptxBodyProps {
+            inset_l: Some(0.0),
+            inset_t: Some(0.0),
+            inset_r: Some(0.0),
+            inset_b: Some(0.0),
+            anchor: Some(PptxAnchor::Top),
+            wrap: Some(true),
+            ..Default::default()
+        },
+        paragraphs,
+        ..Default::default()
+    }
+}
+
+fn push_pptx_text(paragraph: &mut PptxParagraph, text: &str, style: &PptxRunStyle) {
+    if text.is_empty() {
+        return;
+    }
+    paragraph.runs.push(PptxRun {
+        text: text.to_string(),
+        props: style.run_props(),
+        kind: PptxRunKind::Text,
+    });
+}
+
+fn push_pptx_break(paragraph: &mut PptxParagraph, style: &PptxRunStyle) {
+    paragraph.runs.push(PptxRun {
+        text: String::new(),
+        props: style.run_props(),
+        kind: PptxRunKind::Break,
+    });
+}
+
+fn fill_pptx_inlines(
+    paragraph: &mut PptxParagraph,
+    inlines: &[Inline],
+    style: &PptxRunStyle,
+    remaining: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_NESTING_DEPTH {
+        return;
+    }
+    for inline in inlines {
+        if *remaining == 0 {
+            break;
+        }
+        match inline {
+            Inline::Text(text) => {
+                let clean = sanitize_text(text, true, *remaining);
+                *remaining = remaining.saturating_sub(clean.chars().count());
+                push_pptx_text(paragraph, &clean, style);
+            }
+            Inline::Bold(children) => {
+                let mut nested = style.clone();
+                nested.bold = Some(true);
+                fill_pptx_inlines(paragraph, children, &nested, remaining, depth + 1);
+            }
+            Inline::Italic(children) => {
+                let mut nested = style.clone();
+                nested.italic = Some(true);
+                fill_pptx_inlines(paragraph, children, &nested, remaining, depth + 1);
+            }
+            Inline::Strikethrough(children) => {
+                let mut nested = style.clone();
+                nested.strike = true;
+                fill_pptx_inlines(paragraph, children, &nested, remaining, depth + 1);
+            }
+            Inline::Code(text) => {
+                let clean = sanitize_text(text, false, *remaining);
+                *remaining = remaining.saturating_sub(clean.chars().count());
+                let mut nested = style.clone();
+                nested.font = Some(PPTX_CODE_FONT.to_string());
+                nested.size = style.size.map(|size| size * 0.92);
+                nested.color = Some(PPTX_CODE_RGB);
+                push_pptx_text(paragraph, &clean, &nested);
+            }
+            Inline::Link { text, url } => {
+                let mut nested = style.clone();
+                if let Some(link) = clean_link(url) {
+                    nested.link = Some(link);
+                    nested.color = Some(PPTX_LINK_RGB);
+                }
+                fill_pptx_inlines(paragraph, text, &nested, remaining, depth + 1);
+            }
+            Inline::Image { alt, .. } => {
+                let placeholder = image_placeholder(alt);
+                let clean = sanitize_text(&placeholder, false, (*remaining).min(512));
+                *remaining = remaining.saturating_sub(clean.chars().count());
+                let mut nested = style.clone();
+                nested.color = Some(PPTX_MUTED_RGB);
+                push_pptx_text(paragraph, &clean, &nested);
+            }
+            Inline::LineBreak => push_pptx_break(paragraph, style),
+        }
+    }
+}
+
+fn split_pptx_paragraph(paragraph: PptxParagraph, max_chars: usize) -> Vec<PptxParagraph> {
+    let max_chars = max_chars.max(1);
+    if paragraph.char_len() <= max_chars {
+        return vec![paragraph];
+    }
+    let level = paragraph.level;
+    let props = paragraph.props.clone();
+    let def_props = paragraph.def_props.clone();
+    let end_props = paragraph.end_props.clone();
+    let new_paragraph = || PptxParagraph {
+        level,
+        props: props.clone(),
+        def_props: def_props.clone(),
+        end_props: end_props.clone(),
+        runs: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut current = new_paragraph();
+    let mut count = 0usize;
+    for run in paragraph.runs {
+        if matches!(run.kind, PptxRunKind::Text) {
+            let mut buffer = String::new();
+            for ch in run.text.chars() {
+                if count >= max_chars {
+                    if !buffer.is_empty() {
+                        current.runs.push(PptxRun {
+                            text: std::mem::take(&mut buffer),
+                            props: run.props.clone(),
+                            kind: PptxRunKind::Text,
+                        });
+                    }
+                    out.push(std::mem::replace(&mut current, new_paragraph()));
+                    count = 0;
+                }
+                buffer.push(ch);
+                count += 1;
+            }
+            if !buffer.is_empty() {
+                current.runs.push(PptxRun {
+                    text: buffer,
+                    props: run.props,
+                    kind: PptxRunKind::Text,
+                });
+            }
+        } else {
+            let len = run.char_len();
+            if count >= max_chars && !current.runs.is_empty() {
+                out.push(std::mem::replace(&mut current, new_paragraph()));
+                count = 0;
+            }
+            current.runs.push(run);
+            count += len;
+        }
+    }
+    if !current.runs.is_empty() || out.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn pptx_chars_per_line(size: f64, indent: f64) -> usize {
+    let available =
+        (PPTX_CONTENT_WIDTH - indent.clamp(0.0, (PPTX_CONTENT_WIDTH - 120.0).max(0.0))).max(120.0);
+    let char_width = (size * 0.5).max(1.0);
+    ((available / char_width).floor() as usize).max(1)
+}
+
+fn pptx_max_paragraph_chars(size: f64, indent: f64, space_after: f64) -> usize {
+    let line_height = (size * PPTX_LINE_HEIGHT_SCALE).max(1.0);
+    let lines_that_fit = ((PPTX_BODY_HEIGHT - space_after) / line_height)
+        .floor()
+        .max(1.0) as usize;
+    let max_lines = lines_that_fit
+        .saturating_sub(1)
+        .max(1)
+        .min(PPTX_MAX_LINES_PER_SLIDE.saturating_sub(2).max(1));
+    pptx_chars_per_line(size, indent).saturating_mul(max_lines)
+}
+
+fn estimate_pptx_lines(paragraph: &PptxParagraph, size: f64, indent: f64) -> usize {
+    let chars = paragraph.char_len();
+    if chars == 0 {
+        return 1;
+    }
+    let per_line = pptx_chars_per_line(size, indent);
+    chars.div_ceil(per_line).max(1)
+}
+
+fn pptx_row_height(row: &[Vec<Inline>], columns: usize, column_width: f64) -> f64 {
+    let mut max_lines = 1usize;
+    for column in 0..columns {
+        let cell = row.get(column).map(Vec::as_slice).unwrap_or(&[]);
+        let text = plain_text(cell);
+        let chars = text.chars().take(PPTX_MAX_CELL_CHARS).count();
+        let usable = (column_width - 10.0).max(12.0);
+        let char_width = (PPTX_TABLE_FONT_SIZE * 0.5).max(1.0);
+        let per_line = ((usable / char_width).floor() as usize).max(1);
+        let lines = if chars == 0 {
+            1
+        } else {
+            chars.div_ceil(per_line).clamp(1, 6)
+        };
+        max_lines = max_lines.max(lines);
+    }
+    ((max_lines as f64) * PPTX_TABLE_FONT_SIZE * PPTX_LINE_HEIGHT_SCALE + 8.0)
+        .clamp(PPTX_TABLE_ROW_MIN_HEIGHT, PPTX_TABLE_ROW_MAX_HEIGHT)
+}
+
+#[derive(Clone, Copy)]
+struct PptxBlockContext {
+    indent: f64,
+    italic: bool,
+    color: Option<(u8, u8, u8)>,
+    quote: bool,
+}
+
+impl Default for PptxBlockContext {
+    fn default() -> Self {
+        Self {
+            indent: 0.0,
+            italic: false,
+            color: None,
+            quote: false,
+        }
+    }
+}
+
+enum PptxSlideItem {
+    Text {
+        paragraphs: Vec<PptxParagraph>,
+        height: f64,
+    },
+    Table {
+        table: Box<PptxTable>,
+        height: f64,
+        x: f64,
+        width: f64,
+    },
+}
+
+#[derive(Default)]
+struct PptxSlideDraft {
+    title: Option<PptxParagraph>,
+    items: Vec<PptxSlideItem>,
+    block_count: usize,
+    chars: usize,
+    lines: usize,
+    height: f64,
+}
+
+impl PptxSlideDraft {
+    fn is_empty(&self) -> bool {
+        self.title.is_none() && self.items.is_empty()
+    }
+
+    fn body_height(&self) -> f64 {
+        if self.title.is_some() {
+            PPTX_BODY_HEIGHT
+        } else {
+            PPTX_BODY_HEIGHT_NO_TITLE
+        }
+    }
+}
+
+struct PptxBuilder {
+    pres: PptxPresentation,
+    layout_id: LayoutId,
+    slides: Vec<PptxSlideDraft>,
+    current: PptxSlideDraft,
+    block_budget: usize,
+    char_budget: usize,
+    slide_limit_hit: bool,
+}
+
+impl PptxBuilder {
+    fn new(title: Option<&str>) -> Result<Self> {
+        let mut pres = PptxPresentation::default();
+        let (master, max_id) = PptxPlain.master(pres.slide_size, 0);
+        let layout_id = master
+            .layouts
+            .first()
+            .map(|layout| layout.id)
+            .ok_or_else(|| parse_error("PPTX master has no layouts"))?;
+        if let Some(title) = title.and_then(clean_title) {
+            pres.props.title = title;
+        }
+        pres.masters.push(Arc::new(master));
+        pres.next_id = max_id;
+        Ok(Self {
+            pres,
+            layout_id,
+            slides: Vec::new(),
+            current: PptxSlideDraft::default(),
+            block_budget: MAX_BLOCKS,
+            char_budget: MAX_TEXT_CHARS,
+            slide_limit_hit: false,
+        })
+    }
+
+    fn can_continue(&self) -> bool {
+        !self.slide_limit_hit && self.block_budget > 0 && self.char_budget > 0
+    }
+
+    fn flush_current(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+        if self.slides.len() >= PPTX_MAX_SLIDES {
+            self.slide_limit_hit = true;
+            self.current = PptxSlideDraft::default();
+            return;
+        }
+        let draft = std::mem::take(&mut self.current);
+        self.slides.push(draft);
+    }
+
+    fn build_paragraph(
+        &mut self,
+        inlines: &[Inline],
+        style: PptxRunStyle,
+        props: PptxParaProps,
+        level: u8,
+        prefix: Option<&str>,
+        max_chars: usize,
+    ) -> PptxParagraph {
+        let mut remaining = self.char_budget.min(max_chars);
+        let initial = remaining;
+        let mut paragraph = PptxParagraph {
+            level,
+            props,
+            runs: Vec::new(),
+            ..Default::default()
+        };
+        if let Some(prefix) = prefix {
+            let clean = sanitize_text(prefix, false, remaining);
+            remaining = remaining.saturating_sub(clean.chars().count());
+            push_pptx_text(&mut paragraph, &clean, &style);
+        }
+        fill_pptx_inlines(&mut paragraph, inlines, &style, &mut remaining, 0);
+        paragraph.normalize();
+        self.char_budget = self
+            .char_budget
+            .saturating_sub(initial.saturating_sub(remaining));
+        paragraph
+    }
+
+    fn push_paragraph_chunks(
+        &mut self,
+        paragraph: PptxParagraph,
+        size: f64,
+        indent: f64,
+        space_after: f64,
+    ) {
+        if self.slide_limit_hit || self.block_budget == 0 {
+            return;
+        }
+        let max_chars = pptx_max_paragraph_chars(size, indent, space_after);
+        for chunk in split_pptx_paragraph(paragraph, max_chars) {
+            let lines = estimate_pptx_lines(&chunk, size, indent);
+            let chars = chunk.char_len();
+            let height = (lines as f64) * size * PPTX_LINE_HEIGHT_SCALE + space_after;
+            self.push_paragraph_chunk(chunk, height, lines, chars);
+            if self.slide_limit_hit {
+                break;
+            }
+        }
+    }
+
+    fn push_paragraph_chunk(
+        &mut self,
+        paragraph: PptxParagraph,
+        height: f64,
+        lines: usize,
+        chars: usize,
+    ) {
+        if self.slide_limit_hit || self.block_budget == 0 {
+            return;
+        }
+        let extends_text = matches!(self.current.items.last(), Some(PptxSlideItem::Text { .. }));
+        let extra = if self.current.items.is_empty() || extends_text {
+            0.0
+        } else {
+            PPTX_ITEM_GAP
+        };
+        let exceeds = self.current.block_count > 0
+            && (self.current.block_count >= PPTX_MAX_BLOCKS_PER_SLIDE
+                || self.current.chars.saturating_add(chars) > PPTX_MAX_CHARS_PER_SLIDE
+                || self.current.lines.saturating_add(lines) > PPTX_MAX_LINES_PER_SLIDE
+                || self.current.height + extra + height > self.current.body_height());
+        if exceeds {
+            self.flush_current();
+        }
+        let extends_text = matches!(self.current.items.last(), Some(PptxSlideItem::Text { .. }));
+        let extra = if self.current.items.is_empty() || extends_text {
+            0.0
+        } else {
+            PPTX_ITEM_GAP
+        };
+        if let Some(PptxSlideItem::Text {
+            paragraphs,
+            height: item_height,
+        }) = self.current.items.last_mut()
+        {
+            paragraphs.push(paragraph);
+            *item_height += height;
+        } else {
+            self.current.items.push(PptxSlideItem::Text {
+                paragraphs: vec![paragraph],
+                height,
+            });
+        }
+        self.current.block_count = self.current.block_count.saturating_add(1);
+        self.current.chars = self.current.chars.saturating_add(chars);
+        self.current.lines = self.current.lines.saturating_add(lines);
+        self.current.height += extra + height;
+    }
+
+    fn push_table_item(&mut self, table: PptxTable, height: f64, x: f64, width: f64) {
+        if self.slide_limit_hit || self.block_budget == 0 {
+            return;
+        }
+        let extra = if self.current.items.is_empty() {
+            0.0
+        } else {
+            PPTX_ITEM_GAP
+        };
+        let exceeds = self.current.block_count > 0
+            && (self.current.block_count >= PPTX_MAX_BLOCKS_PER_SLIDE
+                || self.current.height + extra + height > self.current.body_height());
+        if exceeds {
+            self.flush_current();
+        }
+        let extra = if self.current.items.is_empty() {
+            0.0
+        } else {
+            PPTX_ITEM_GAP
+        };
+        self.current.items.push(PptxSlideItem::Table {
+            table: Box::new(table),
+            height,
+            x,
+            width,
+        });
+        self.current.block_count = self.current.block_count.saturating_add(1);
+        self.current.height += extra + height;
+    }
+
+    fn build_table_cell(&mut self, inlines: &[Inline], header: bool) -> PptxCell {
+        let style = PptxRunStyle::new(PPTX_TABLE_FONT_SIZE, header, false, PPTX_TEXT_RGB);
+        let props = PptxParaProps {
+            space_after: Some(PptxSpacing::Pts(0.0)),
+            ..Default::default()
+        };
+        let paragraph = self.build_paragraph(inlines, style, props, 0, None, PPTX_MAX_CELL_CHARS);
+        let text = PptxTextBody {
+            body: PptxBodyProps {
+                anchor: Some(PptxAnchor::Middle),
+                wrap: Some(true),
+                ..Default::default()
+            },
+            paragraphs: vec![paragraph],
+            ..Default::default()
+        };
+        PptxCell {
+            text,
+            grid_span: 1,
+            row_span: 1,
+            ..Default::default()
+        }
+    }
+
+    fn emit_table(&mut self, headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>], ctx_indent: f64) {
+        let capped_rows: Vec<&[Vec<Inline>]> = rows
+            .iter()
+            .take(PPTX_MAX_TABLE_ROWS)
+            .map(Vec::as_slice)
+            .collect();
+        let raw_columns = headers
+            .len()
+            .max(capped_rows.iter().map(|row| row.len()).max().unwrap_or(0));
+        let columns = raw_columns.min(PPTX_MAX_TABLE_COLUMNS);
+        if columns == 0 {
+            return;
+        }
+        let has_header = headers
+            .iter()
+            .take(columns)
+            .any(|cell| !plain_text(cell).trim().is_empty());
+        if !has_header && capped_rows.is_empty() {
+            return;
+        }
+        let indent = ctx_indent.clamp(0.0, (PPTX_CONTENT_WIDTH - 240.0).max(0.0));
+        let table_width = PPTX_CONTENT_WIDTH - indent;
+        let column_width = table_width / columns as f64;
+        let mut chunks: Vec<(Vec<&[Vec<Inline>]>, f64)> = Vec::new();
+        let mut current_rows: Vec<&[Vec<Inline>]> = Vec::new();
+        let mut current_height = 0.0f64;
+        if has_header {
+            let header_height = pptx_row_height(headers, columns, column_width);
+            current_rows.push(headers);
+            current_height += header_height;
+        }
+        for row in &capped_rows {
+            if self.slide_limit_hit || self.char_budget == 0 {
+                break;
+            }
+            let row_height = pptx_row_height(row, columns, column_width);
+            let overflows = !current_rows.is_empty()
+                && (current_rows.len() >= PPTX_MAX_TABLE_ROWS_PER_SHAPE
+                    || current_height + row_height > PPTX_TABLE_CHUNK_HEIGHT);
+            if overflows {
+                chunks.push((std::mem::take(&mut current_rows), current_height));
+                current_height = 0.0;
+                if has_header {
+                    let header_height = pptx_row_height(headers, columns, column_width);
+                    current_rows.push(headers);
+                    current_height += header_height;
+                }
+            }
+            current_rows.push(row);
+            current_height += row_height;
+        }
+        if !current_rows.is_empty() {
+            chunks.push((current_rows, current_height));
+        }
+        for (chunk_rows, chunk_height) in chunks {
+            if self.slide_limit_hit || self.char_budget == 0 {
+                break;
+            }
+            let mut table = PptxTable {
+                cols: vec![column_width; columns],
+                style: "medium2-accent1".to_string(),
+                first_row: has_header,
+                band_row: true,
+                ..Default::default()
+            };
+            for (row_index, row) in chunk_rows.iter().enumerate() {
+                let header = has_header && row_index == 0;
+                let mut cells = Vec::with_capacity(columns);
+                for column in 0..columns {
+                    let inlines = row.get(column).map(Vec::as_slice).unwrap_or(&[]);
+                    cells.push(self.build_table_cell(inlines, header));
+                }
+                let row_height = pptx_row_height(row, columns, column_width);
+                table.rows.push(PptxRow {
+                    height: row_height,
+                    cells,
+                });
+            }
+            let x = PPTX_MARGIN_X + indent;
+            self.push_table_item(table, chunk_height, x, table_width);
+        }
+    }
+
+    fn convert_list(
+        &mut self,
+        ordered: bool,
+        start: Option<u64>,
+        items: &[Vec<Block>],
+        ctx: PptxBlockContext,
+        depth: usize,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        let start_index = start.unwrap_or(1);
+        for (index, item) in items.iter().enumerate() {
+            if !self.can_continue() {
+                break;
+            }
+            self.block_budget = self.block_budget.saturating_sub(1);
+            let marker = if ordered {
+                format!("{}. ", start_index.saturating_add(index as u64))
+            } else {
+                "• ".to_string()
+            };
+            let level = u8::try_from(depth.min(8)).unwrap_or(8);
+            let color = ctx.color.unwrap_or(PPTX_TEXT_RGB);
+            let style = PptxRunStyle::new(PPTX_BODY_FONT_SIZE, false, ctx.italic, color);
+            let props = pptx_paragraph_props(ctx.indent, 2.0, None, true);
+            let (first_inlines, remaining): (&[Inline], &[Block]) = match item.first() {
+                Some(Block::Paragraph(inlines)) => (inlines.as_slice(), &item[1..]),
+                _ => (&[], item.as_slice()),
+            };
+            let paragraph = self.build_paragraph(
+                first_inlines,
+                style,
+                props,
+                level,
+                Some(&marker),
+                MAX_TEXT_CHARS,
+            );
+            if !paragraph.runs.is_empty() {
+                let estimate_indent = ctx.indent + PPTX_LIST_INDENT;
+                self.push_paragraph_chunks(paragraph, PPTX_BODY_FONT_SIZE, estimate_indent, 2.0);
+            }
+            let content_ctx = PptxBlockContext {
+                indent: (ctx.indent + PPTX_LIST_INDENT).min((PPTX_CONTENT_WIDTH - 160.0).max(0.0)),
+                ..ctx
+            };
+            self.convert_blocks(remaining, content_ctx, depth + 1);
+        }
+    }
+
+    fn convert_blocks(&mut self, blocks: &[Block], ctx: PptxBlockContext, depth: usize) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        for block in blocks {
+            if !self.can_continue() {
+                break;
+            }
+            self.block_budget = self.block_budget.saturating_sub(1);
+            match block {
+                Block::Heading { level, inlines } => {
+                    if *level <= 2 && depth == 0 && !ctx.quote {
+                        let style =
+                            PptxRunStyle::new(PPTX_TITLE_SIZE, true, false, PPTX_HEADING_RGB);
+                        let props = PptxParaProps {
+                            space_after: Some(PptxSpacing::Pts(0.0)),
+                            ..Default::default()
+                        };
+                        let paragraph = self.build_paragraph(
+                            inlines,
+                            style,
+                            props,
+                            0,
+                            None,
+                            PPTX_MAX_TITLE_CHARS,
+                        );
+                        if paragraph.runs.is_empty() {
+                            continue;
+                        }
+                        if !self.current.is_empty() {
+                            self.flush_current();
+                        }
+                        self.current.title = Some(paragraph);
+                        continue;
+                    }
+                    let size = match *level {
+                        1 | 2 => 24.0,
+                        3 => 22.0,
+                        4 => 20.0,
+                        5 => 19.0,
+                        _ => 18.0,
+                    };
+                    let color = ctx.color.unwrap_or(PPTX_HEADING_RGB);
+                    let style = PptxRunStyle::new(size, true, ctx.italic, color);
+                    let props = pptx_paragraph_props(ctx.indent, 4.0, None, false);
+                    let prefix = ctx.quote.then_some("> ");
+                    let paragraph =
+                        self.build_paragraph(inlines, style, props, 0, prefix, MAX_TEXT_CHARS);
+                    if paragraph.runs.is_empty() {
+                        continue;
+                    }
+                    self.push_paragraph_chunks(paragraph, size, ctx.indent, 4.0);
+                }
+                Block::Paragraph(inlines) => {
+                    let color = ctx.color.unwrap_or(PPTX_TEXT_RGB);
+                    let style = PptxRunStyle::new(PPTX_BODY_FONT_SIZE, false, ctx.italic, color);
+                    let props =
+                        pptx_paragraph_props(ctx.indent, PPTX_BODY_SPACE_AFTER, None, false);
+                    let prefix = ctx.quote.then_some("> ");
+                    let paragraph =
+                        self.build_paragraph(inlines, style, props, 0, prefix, MAX_TEXT_CHARS);
+                    if paragraph.runs.is_empty() {
+                        continue;
+                    }
+                    self.push_paragraph_chunks(
+                        paragraph,
+                        PPTX_BODY_FONT_SIZE,
+                        ctx.indent,
+                        PPTX_BODY_SPACE_AFTER,
+                    );
+                }
+                Block::CodeBlock { code, .. } => {
+                    let cap = self
+                        .char_budget
+                        .min(MAX_CODE_CHARS)
+                        .min(PPTX_MAX_CODE_CHARS);
+                    if cap == 0 {
+                        continue;
+                    }
+                    let sanitized = sanitize_code(code, cap);
+                    self.char_budget = self.char_budget.saturating_sub(sanitized.chars().count());
+                    if sanitized.is_empty() && code.is_empty() {
+                        continue;
+                    }
+                    let indent =
+                        (ctx.indent + 12.0).clamp(0.0, (PPTX_CONTENT_WIDTH - 120.0).max(0.0));
+                    let mut style =
+                        PptxRunStyle::new(PPTX_CODE_FONT_SIZE, false, false, PPTX_CODE_RGB);
+                    style.font = Some(PPTX_CODE_FONT.to_string());
+                    let props = pptx_paragraph_props(indent, 0.0, None, false);
+                    let mut emitted = 0usize;
+                    for line in sanitized.split('\n') {
+                        if emitted >= PPTX_MAX_CODE_LINES || self.slide_limit_hit {
+                            break;
+                        }
+                        if line.is_empty() {
+                            let paragraph = PptxParagraph {
+                                props: props.clone(),
+                                ..Default::default()
+                            };
+                            self.push_paragraph_chunks(paragraph, PPTX_CODE_FONT_SIZE, indent, 0.0);
+                            emitted += 1;
+                            continue;
+                        }
+                        let mut chunk = String::new();
+                        let mut chunk_chars = 0usize;
+                        for ch in line.chars() {
+                            if chunk_chars >= PPTX_MAX_CODE_LINE_CHARS {
+                                let mut paragraph = PptxParagraph {
+                                    props: props.clone(),
+                                    ..Default::default()
+                                };
+                                push_pptx_text(&mut paragraph, &chunk, &style);
+                                self.push_paragraph_chunks(
+                                    paragraph,
+                                    PPTX_CODE_FONT_SIZE,
+                                    indent,
+                                    0.0,
+                                );
+                                emitted += 1;
+                                chunk.clear();
+                                chunk_chars = 0;
+                                if emitted >= PPTX_MAX_CODE_LINES || self.slide_limit_hit {
+                                    break;
+                                }
+                            }
+                            chunk.push(ch);
+                            chunk_chars += 1;
+                        }
+                        if !chunk.is_empty()
+                            && emitted < PPTX_MAX_CODE_LINES
+                            && !self.slide_limit_hit
+                        {
+                            let mut paragraph = PptxParagraph {
+                                props: props.clone(),
+                                ..Default::default()
+                            };
+                            push_pptx_text(&mut paragraph, &chunk, &style);
+                            self.push_paragraph_chunks(paragraph, PPTX_CODE_FONT_SIZE, indent, 0.0);
+                            emitted += 1;
+                        }
+                    }
+                }
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                } => {
+                    self.convert_list(*ordered, *start, items, ctx, depth + 1);
+                }
+                Block::BlockQuote(children) => {
+                    let quote_ctx = PptxBlockContext {
+                        indent: (ctx.indent + PPTX_QUOTE_INDENT)
+                            .min((PPTX_CONTENT_WIDTH - 160.0).max(0.0)),
+                        italic: true,
+                        color: Some(ctx.color.unwrap_or(PPTX_QUOTE_RGB)),
+                        quote: true,
+                    };
+                    self.convert_blocks(children, quote_ctx, depth + 1);
+                }
+                Block::Table { headers, rows } => {
+                    self.emit_table(headers, rows, ctx.indent);
+                }
+                Block::Image { alt, .. } => {
+                    let placeholder = image_placeholder(alt);
+                    let style =
+                        PptxRunStyle::new(PPTX_BODY_FONT_SIZE, false, false, PPTX_MUTED_RGB);
+                    let props =
+                        pptx_paragraph_props(ctx.indent, PPTX_BODY_SPACE_AFTER, None, false);
+                    let prefix = ctx.quote.then_some("> ");
+                    let paragraph = self.build_paragraph(
+                        &[Inline::Text(placeholder)],
+                        style,
+                        props,
+                        0,
+                        prefix,
+                        MAX_TEXT_CHARS,
+                    );
+                    if paragraph.runs.is_empty() {
+                        continue;
+                    }
+                    self.push_paragraph_chunks(
+                        paragraph,
+                        PPTX_BODY_FONT_SIZE,
+                        ctx.indent,
+                        PPTX_BODY_SPACE_AFTER,
+                    );
+                }
+                Block::ThematicBreak => {
+                    let style =
+                        PptxRunStyle::new(PPTX_BODY_FONT_SIZE, false, false, PPTX_MUTED_RGB);
+                    let props = pptx_paragraph_props(
+                        ctx.indent,
+                        PPTX_BODY_SPACE_AFTER,
+                        Some(PptxAlign::Center),
+                        false,
+                    );
+                    let paragraph = self.build_paragraph(
+                        &[Inline::Text("────────".to_string())],
+                        style,
+                        props,
+                        0,
+                        None,
+                        32,
+                    );
+                    if paragraph.runs.is_empty() {
+                        continue;
+                    }
+                    self.push_paragraph_chunks(
+                        paragraph,
+                        PPTX_BODY_FONT_SIZE,
+                        ctx.indent,
+                        PPTX_BODY_SPACE_AFTER,
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.flush_current();
+        if self.slides.is_empty() {
+            self.slides.push(PptxSlideDraft::default());
+        }
+        let drafts = std::mem::take(&mut self.slides);
+        let layout_id = self.layout_id;
+        for (index, draft) in drafts.into_iter().enumerate() {
+            let slide_id = self
+                .pres
+                .alloc_id()
+                .ok_or_else(|| parse_error("PPTX id space exhausted"))?;
+            let mut shapes = Vec::new();
+            let has_title = draft.title.is_some();
+            let body_top = if has_title {
+                PPTX_BODY_TOP
+            } else {
+                PPTX_BODY_TOP_NO_TITLE
+            };
+            if let Some(title) = draft.title {
+                let shape_id = self
+                    .pres
+                    .alloc_id()
+                    .ok_or_else(|| parse_error("PPTX id space exhausted"))?;
+                let mut title_paragraph = title;
+                title_paragraph.normalize();
+                shapes.push(PptxShape {
+                    id: PptxShapeId(shape_id),
+                    name: "Title".to_string(),
+                    xfrm: Some(PptxXfrm::new(
+                        PPTX_MARGIN_X,
+                        PPTX_TITLE_Y,
+                        PPTX_CONTENT_WIDTH,
+                        PPTX_TITLE_HEIGHT,
+                    )),
+                    kind: PptxShapeKind::Shape,
+                    ph: Some(PptxPlaceholder {
+                        kind: PhType::Title,
+                        ..Default::default()
+                    }),
+                    text: Some(pptx_text_body(vec![title_paragraph])),
+                    ..Default::default()
+                });
+            }
+            let mut y = body_top;
+            for (item_index, item) in draft.items.into_iter().enumerate() {
+                if item_index > 0 {
+                    y += PPTX_ITEM_GAP;
+                }
+                match item {
+                    PptxSlideItem::Text { paragraphs, height } => {
+                        let shape_id = self
+                            .pres
+                            .alloc_id()
+                            .ok_or_else(|| parse_error("PPTX id space exhausted"))?;
+                        let shape_height = height.max(1.0);
+                        shapes.push(PptxShape {
+                            id: PptxShapeId(shape_id),
+                            name: format!("Content {}", item_index + 1),
+                            xfrm: Some(PptxXfrm::new(
+                                PPTX_MARGIN_X,
+                                y,
+                                PPTX_CONTENT_WIDTH,
+                                shape_height,
+                            )),
+                            kind: PptxShapeKind::Shape,
+                            text_box: true,
+                            text: Some(pptx_text_body(paragraphs)),
+                            ..Default::default()
+                        });
+                        y += shape_height;
+                    }
+                    PptxSlideItem::Table {
+                        table,
+                        height,
+                        x,
+                        width,
+                    } => {
+                        let shape_id = self
+                            .pres
+                            .alloc_id()
+                            .ok_or_else(|| parse_error("PPTX id space exhausted"))?;
+                        let shape_height = height.max(1.0);
+                        shapes.push(PptxShape {
+                            id: PptxShapeId(shape_id),
+                            name: format!("Table {}", item_index + 1),
+                            xfrm: Some(PptxXfrm::new(x, y, width, shape_height)),
+                            kind: PptxShapeKind::Table(*table),
+                            ..Default::default()
+                        });
+                        y += shape_height;
+                    }
+                }
+            }
+            self.pres.slides.push(Arc::new(PptxSlide {
+                id: SlideId(slide_id),
+                layout: layout_id,
+                name: format!("Slide {}", index + 1),
+                shapes,
+                ..Default::default()
+            }));
+        }
+        self.pres.fix_next_id();
+        if let Some(problem) = self.pres.validate().into_iter().next() {
+            return Err(parse_error(format!("PPTX model invalid: {problem}")));
+        }
+        craft_pptx::export(&self.pres, &PptxPlain)
+            .map_err(|err| parse_error(format!("PPTX write failed: {err}")))
+    }
+}
+
+/// Exports a shared-IR document to a PPTX package using `craft-pptx`.
+///
+/// Headings of level 1–2 start a slide and become its title placeholder; lower
+/// heading levels are rendered as bold larger body paragraphs. Body text keeps
+/// bold/italic/strikethrough runs, monospace inline code and links; lists use
+/// text markers with paragraph indentation, block quotes are italic indented
+/// paragraphs prefixed with `> `, code blocks are smaller monospace paragraphs,
+/// thematic breaks become a `────────` paragraph, and images (both block and
+/// inline) become `[Image: alt]` placeholders. Slides split at headings and
+/// when estimated block/character/line/height limits are reached; tables use
+/// `ShapeKind::Table` with a bold header row and split across slides when tall.
+/// Document `title` is stored in the core properties. `base_dir` is accepted
+/// for API symmetry with PDF/DOCX export but images are always placeholders.
+/// No external tools are required; inputs and output are bounded.
+pub fn document_to_pptx(
+    doc: &Document,
+    title: Option<&str>,
+    _base_dir: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let mut builder = PptxBuilder::new(title)?;
+    builder.convert_blocks(&doc.blocks, PptxBlockContext::default(), 0);
+    builder.finish()
 }

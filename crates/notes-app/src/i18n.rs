@@ -271,13 +271,17 @@ pub enum TextKey {
     PdfMergePickerClosed,
     ExportPdf,
     ExportDocx,
+    ExportPptx,
     CommandExportActivePdf,
     CommandExportActiveDocx,
+    CommandExportActivePptx,
     ExportedTo,
     ExportFailed,
     ExportUnsupported,
     ExportDocxFailed,
     ExportDocxUnsupported,
+    ExportPptxFailed,
+    ExportPptxUnsupported,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1441,6 +1445,11 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "DOCX olarak dışa aktar…",
             Language::German => "Als DOCX exportieren…",
         },
+        TextKey::ExportPptx => match lang {
+            Language::English => "Export as PPTX…",
+            Language::Turkish => "PPTX olarak dışa aktar…",
+            Language::German => "Als PPTX exportieren…",
+        },
         TextKey::CommandExportActivePdf => match lang {
             Language::English => "Export Active File as PDF",
             Language::Turkish => "Etkin Dosyayı PDF Olarak Dışa Aktar",
@@ -1450,6 +1459,11 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "Export Active File as DOCX",
             Language::Turkish => "Etkin Dosyayı DOCX Olarak Dışa Aktar",
             Language::German => "Aktive Datei als DOCX exportieren",
+        },
+        TextKey::CommandExportActivePptx => match lang {
+            Language::English => "Export Active File as PPTX",
+            Language::Turkish => "Etkin Dosyayı PPTX Olarak Dışa Aktar",
+            Language::German => "Aktive Datei als PPTX exportieren",
         },
         TextKey::ExportedTo => match lang {
             Language::English => "Exported to {0}",
@@ -1475,6 +1489,16 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::English => "This file cannot be exported as DOCX",
             Language::Turkish => "Bu dosya DOCX olarak dışa aktarılamaz",
             Language::German => "Diese Datei kann nicht als DOCX exportiert werden",
+        },
+        TextKey::ExportPptxFailed => match lang {
+            Language::English => "Could not export PPTX: {0}",
+            Language::Turkish => "PPTX dışa aktarılamadı: {0}",
+            Language::German => "PPTX konnte nicht exportiert werden: {0}",
+        },
+        TextKey::ExportPptxUnsupported => match lang {
+            Language::English => "This file cannot be exported as PPTX",
+            Language::Turkish => "Bu dosya PPTX olarak dışa aktarılamaz",
+            Language::German => "Diese Datei kann nicht als PPTX exportiert werden",
         },
     }
 }
@@ -1743,13 +1767,17 @@ mod tests {
         TextKey::PdfMergePickerClosed,
         TextKey::ExportPdf,
         TextKey::ExportDocx,
+        TextKey::ExportPptx,
         TextKey::CommandExportActivePdf,
         TextKey::CommandExportActiveDocx,
+        TextKey::CommandExportActivePptx,
         TextKey::ExportedTo,
         TextKey::ExportFailed,
         TextKey::ExportUnsupported,
         TextKey::ExportDocxFailed,
         TextKey::ExportDocxUnsupported,
+        TextKey::ExportPptxFailed,
+        TextKey::ExportPptxUnsupported,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {
