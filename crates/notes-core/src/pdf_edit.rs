@@ -1,10 +1,13 @@
-//! In-place PDF editing: page operations, annotations, merging, and atomic save.
+//! In-place PDF editing: page operations, annotations, text stamping,
+//! merging, and atomic save.
 //!
-//! Editing uses `lopdf` for page-tree and annotation manipulation. Merging uses
-//! Poppler's `pdfunite` (already required for PDF preview) with a temporary
-//! output in the same directory followed by an atomic rename.
+//! Editing uses `lopdf` for page-tree, annotation, and content manipulation.
+//! Text stamping embeds the bundled Noto Sans TrueType font as a Type0 font
+//! with a ToUnicode CMap so stamped text is visible, selectable, and
+//! extractable. Merging uses Poppler's `pdfunite` with a temporary output in
+//! the same directory followed by an atomic rename.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,11 +15,17 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, StringFormat};
+use ttf_parser::{Face, GlyphId};
 
 use crate::error::{CoreError, Result};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const PAGE_TREE_DEPTH_LIMIT: usize = 256;
+const NOTO_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+const TEXT_MIN_SIZE: f32 = 4.0;
+const TEXT_MAX_SIZE: f32 = 200.0;
+const DEFAULT_TEXT_SIZE: f32 = 14.0;
+const TEXT_FONT_RESOURCE_PREFIX: &str = "NotesText";
 
 fn parse_error(message: impl AsRef<str>) -> CoreError {
     let text = message.as_ref();
@@ -74,6 +83,147 @@ pub fn map_normalized_point(
         _ => (u * width, (1.0 - v) * height),
     };
     (x0 + rx, y0 + ry)
+}
+
+/// Computes the PDF text matrix `(a, b, c, d, e, f)` for a normalized
+/// displayed-page anchor (left baseline, top-left origin) so text appears
+/// upright and horizontal after the page `/Rotate` is applied.
+pub fn text_matrix(
+    pos_norm: (f32, f32),
+    media_box: (f32, f32, f32, f32),
+    rotation: i32,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let (e, f) = map_normalized_point(pos_norm, media_box, rotation);
+    match normalize_rotation(rotation) {
+        90 => (0.0, 1.0, -1.0, 0.0, e, f),
+        180 => (-1.0, 0.0, 0.0, -1.0, e, f),
+        270 => (0.0, -1.0, 1.0, 0.0, e, f),
+        _ => (1.0, 0.0, 0.0, 1.0, e, f),
+    }
+}
+
+fn clamp_text_size(size_pt: f32) -> f32 {
+    if size_pt.is_finite() {
+        size_pt.clamp(TEXT_MIN_SIZE, TEXT_MAX_SIZE)
+    } else {
+        DEFAULT_TEXT_SIZE
+    }
+}
+
+fn format_pdf_number(value: f32) -> String {
+    let value = finite(value, 0.0);
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let text = format!("{value:.4}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn font_post_script_name(face: &Face<'_>) -> String {
+    let raw = face
+        .names()
+        .into_iter()
+        .filter(|name| name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+        .find_map(|name| name.to_string())
+        .unwrap_or_else(|| "NotoSans-Regular".to_string());
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .collect();
+    if cleaned.is_empty() {
+        "NotoSans-Regular".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn map_text_glyphs(face: &Face<'_>, text: &str) -> Result<(Vec<u16>, BTreeMap<u16, char>)> {
+    let fallback = face.glyph_index('?');
+    let mut glyphs = Vec::new();
+    let mut used_glyphs = BTreeMap::new();
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        let (glyph, mapped_char) = match face.glyph_index(ch) {
+            Some(glyph) => (glyph, ch),
+            None => match fallback {
+                Some(glyph) => (glyph, '?'),
+                None => (GlyphId(0), '?'),
+            },
+        };
+        glyphs.push(glyph.0);
+        used_glyphs.entry(glyph.0).or_insert(mapped_char);
+    }
+    if glyphs.is_empty() {
+        return Err(parse_error("text contains no printable characters"));
+    }
+    Ok((glyphs, used_glyphs))
+}
+
+fn build_glyph_hex(glyphs: &[u16]) -> String {
+    let mut out = String::with_capacity(glyphs.len() * 4);
+    for glyph in glyphs {
+        out.push_str(&format!("{glyph:04X}"));
+    }
+    out
+}
+
+fn build_width_array(widths: &[(u16, i64)]) -> Object {
+    let mut items = Vec::new();
+    let mut index = 0usize;
+    while index < widths.len() {
+        let start = widths[index].0;
+        let mut run = Vec::new();
+        let mut expected = start;
+        while index < widths.len() && widths[index].0 == expected {
+            run.push(Object::Integer(widths[index].1));
+            index += 1;
+            expected = expected.saturating_add(1);
+        }
+        items.push(Object::Integer(i64::from(start)));
+        items.push(Object::Array(run));
+    }
+    Object::Array(items)
+}
+
+fn build_to_unicode_cmap(glyphs: &[(u16, char)]) -> String {
+    let mut out = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         1 begincodespacerange\n\
+         <0000> <FFFF>\n\
+         endcodespacerange\n",
+    );
+    for chunk in glyphs.chunks(100) {
+        out.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (glyph, ch) in chunk {
+            let mut units = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut units);
+            out.push_str(&format!("<{glyph:04X}> <"));
+            for unit in encoded {
+                out.push_str(&format!("{unit:04X}"));
+            }
+            out.push_str(">\n");
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str(
+        "endcmap\n\
+         CMapName currentdict /CMap defineresource pop\n\
+         end\n\
+         end\n",
+    );
+    out
 }
 
 fn unique_sibling_path(path: &Path, tag: &str) -> PathBuf {
@@ -260,6 +410,7 @@ pub enum RectKind {
 pub struct PdfEditSession {
     path: PathBuf,
     doc: LopdfDocument,
+    text_font_descriptor: Option<ObjectId>,
 }
 
 impl PdfEditSession {
@@ -281,6 +432,7 @@ impl PdfEditSession {
         Ok(Self {
             path: path.to_path_buf(),
             doc,
+            text_font_descriptor: None,
         })
     }
 
@@ -643,6 +795,264 @@ impl PdfEditSession {
         self.add_annotation(page_id, annotation)
     }
 
+    fn append_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
+        let content_id = self
+            .doc
+            .try_add_object(Object::Stream(Stream::new(Dictionary::new(), content)))
+            .map_err(lopdf_error)?;
+        let indirect_array = match self
+            .doc
+            .get_dictionary(page_id)
+            .map_err(lopdf_error)?
+            .get(b"Contents")
+        {
+            Ok(Object::Reference(id)) => {
+                matches!(self.doc.objects.get(id), Some(Object::Array(_))).then_some(*id)
+            }
+            _ => None,
+        };
+        if let Some(array_id) = indirect_array
+            && let Some(Object::Array(array)) = self.doc.objects.get_mut(&array_id)
+        {
+            array.push(Object::Reference(content_id));
+            return Ok(());
+        }
+        let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+        match page.get_mut(b"Contents") {
+            Ok(Object::Array(array)) => array.push(Object::Reference(content_id)),
+            Ok(other) => {
+                let existing = std::mem::replace(other, Object::Null);
+                let mut entries = Vec::new();
+                if !existing.is_null() {
+                    entries.push(existing);
+                }
+                entries.push(Object::Reference(content_id));
+                page.set("Contents", Object::Array(entries));
+            }
+            Err(_) => {
+                page.set(
+                    "Contents",
+                    Object::Array(vec![Object::Reference(content_id)]),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_font_resource(&mut self, page_id: ObjectId, font_id: ObjectId) -> Result<String> {
+        let resources_object = self.resolve_inherited_object(page_id, b"Resources")?;
+        let mut resources = match resources_object {
+            Some(object) => {
+                let (_, resolved) = self.doc.dereference(&object).map_err(lopdf_error)?;
+                resolved.as_dict().map_err(lopdf_error)?.clone()
+            }
+            None => Dictionary::new(),
+        };
+        let mut fonts = match resources.get(b"Font").ok().cloned() {
+            Some(object) => {
+                let (_, resolved) = self.doc.dereference(&object).map_err(lopdf_error)?;
+                resolved.as_dict().cloned().unwrap_or_default()
+            }
+            None => Dictionary::new(),
+        };
+        let mut index = 0usize;
+        let font_name = loop {
+            let candidate = format!("{TEXT_FONT_RESOURCE_PREFIX}{index}");
+            if fonts.get(candidate.as_bytes()).is_err() {
+                break candidate;
+            }
+            index += 1;
+            if index > 100_000 {
+                return Err(parse_error("too many text font resources on page"));
+            }
+        };
+        fonts.set(font_name.as_str(), Object::Reference(font_id));
+        resources.set("Font", Object::Dictionary(fonts));
+        let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+        page.set("Resources", Object::Dictionary(resources));
+        Ok(font_name)
+    }
+
+    fn ensure_text_font_descriptor(&mut self, face: &Face<'_>) -> Result<ObjectId> {
+        if let Some(id) = self.text_font_descriptor
+            && self.doc.objects.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        let units_per_em = face.units_per_em();
+        if units_per_em == 0 {
+            return Err(parse_error("embedded font has zero units per em"));
+        }
+        let scale = 1000.0 / f64::from(units_per_em);
+        let scaled = |value: f64| -> i64 { (value * scale).round() as i64 };
+        let bbox = face.global_bounding_box();
+        let ascent = scaled(f64::from(face.ascender()));
+        let descent = scaled(f64::from(face.descender()));
+        let cap_height = face
+            .tables()
+            .os2
+            .and_then(|os2| os2.capital_height())
+            .map(|value| scaled(f64::from(value)))
+            .filter(|value| *value > 0)
+            .unwrap_or(ascent);
+        let post_script_name = font_post_script_name(face);
+
+        let mut font_stream_dict = Dictionary::new();
+        font_stream_dict.set("Length1", Object::Integer(NOTO_SANS_REGULAR.len() as i64));
+        let font_stream =
+            Stream::new(font_stream_dict, NOTO_SANS_REGULAR.to_vec()).with_compression(false);
+        let font_file_id = self
+            .doc
+            .try_add_object(Object::Stream(font_stream))
+            .map_err(lopdf_error)?;
+
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+        descriptor.set("FontName", Object::Name(post_script_name.into_bytes()));
+        descriptor.set("Flags", Object::Integer(32));
+        descriptor.set(
+            "FontBBox",
+            Object::Array(vec![
+                Object::Integer(scaled(f64::from(bbox.x_min))),
+                Object::Integer(scaled(f64::from(bbox.y_min))),
+                Object::Integer(scaled(f64::from(bbox.x_max))),
+                Object::Integer(scaled(f64::from(bbox.y_max))),
+            ]),
+        );
+        descriptor.set("ItalicAngle", Object::Integer(0));
+        descriptor.set("Ascent", Object::Integer(ascent));
+        descriptor.set("Descent", Object::Integer(descent));
+        descriptor.set("CapHeight", Object::Integer(cap_height));
+        descriptor.set("StemV", Object::Integer(80));
+        descriptor.set("FontFile2", Object::Reference(font_file_id));
+        let descriptor_id = self
+            .doc
+            .try_add_object(Object::Dictionary(descriptor))
+            .map_err(lopdf_error)?;
+        self.text_font_descriptor = Some(descriptor_id);
+        Ok(descriptor_id)
+    }
+
+    fn build_cid_font(
+        &mut self,
+        face: &Face<'_>,
+        used_glyphs: &BTreeMap<u16, char>,
+        descriptor_id: ObjectId,
+        post_script_name: &str,
+    ) -> Result<ObjectId> {
+        let units_per_em = face.units_per_em();
+        if units_per_em == 0 {
+            return Err(parse_error("embedded font has zero units per em"));
+        }
+        let scale = 1000.0 / f64::from(units_per_em);
+        let widths: Vec<(u16, i64)> = used_glyphs
+            .keys()
+            .map(|glyph| {
+                let advance = face
+                    .glyph_hor_advance(GlyphId(*glyph))
+                    .map(f64::from)
+                    .unwrap_or(f64::from(units_per_em));
+                (*glyph, (advance * scale).round() as i64)
+            })
+            .collect();
+        let mut cid_system = Dictionary::new();
+        cid_system.set("Registry", Object::string_literal("Adobe"));
+        cid_system.set("Ordering", Object::string_literal("Identity"));
+        cid_system.set("Supplement", Object::Integer(0));
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set(
+            "BaseFont",
+            Object::Name(post_script_name.as_bytes().to_vec()),
+        );
+        cid.set("CIDSystemInfo", Object::Dictionary(cid_system));
+        cid.set("FontDescriptor", Object::Reference(descriptor_id));
+        cid.set("DW", Object::Integer(1000));
+        cid.set("W", build_width_array(&widths));
+        cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec()));
+        self.doc
+            .try_add_object(Object::Dictionary(cid))
+            .map_err(lopdf_error)
+    }
+
+    /// Adds visible, selectable text to the page content using the embedded
+    /// Noto Sans font (Type0/Identity-H) with a ToUnicode CMap.
+    ///
+    /// `pos_norm` is the left baseline point in normalized displayed-page
+    /// coordinates (0..1, top-left origin). `size_pt` is clamped to
+    /// 4..=200 points and `color` channels to 0..=1. Newlines are ignored.
+    pub fn add_text(
+        &mut self,
+        page: usize,
+        pos_norm: (f32, f32),
+        text: &str,
+        size_pt: f32,
+        color: (f32, f32, f32),
+    ) -> Result<()> {
+        let page_id = self.page_id(page)?;
+        if text.trim().is_empty() {
+            return Err(parse_error("text must not be empty"));
+        }
+        let size_pt = clamp_text_size(size_pt);
+        let red = finite(color.0, 0.0).clamp(0.0, 1.0);
+        let green = finite(color.1, 0.0).clamp(0.0, 1.0);
+        let blue = finite(color.2, 0.0).clamp(0.0, 1.0);
+        let face = Face::parse(NOTO_SANS_REGULAR, 0)
+            .map_err(|err| parse_error(format!("embedded font could not be parsed: {err}")))?;
+        let (glyphs, used_glyphs) = map_text_glyphs(&face, text)?;
+        let post_script_name = font_post_script_name(&face);
+        let descriptor_id = self.ensure_text_font_descriptor(&face)?;
+        let cid_font_id =
+            self.build_cid_font(&face, &used_glyphs, descriptor_id, &post_script_name)?;
+        let cmap_entries: Vec<(u16, char)> = used_glyphs
+            .iter()
+            .map(|(glyph, ch)| (*glyph, *ch))
+            .collect();
+        let cmap = build_to_unicode_cmap(&cmap_entries);
+        let cmap_id = self
+            .doc
+            .try_add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                cmap.into_bytes(),
+            )))
+            .map_err(lopdf_error)?;
+        let mut type0 = Dictionary::new();
+        type0.set("Type", Object::Name(b"Font".to_vec()));
+        type0.set("Subtype", Object::Name(b"Type0".to_vec()));
+        type0.set("BaseFont", Object::Name(post_script_name.into_bytes()));
+        type0.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+        type0.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_font_id)]),
+        );
+        type0.set("ToUnicode", Object::Reference(cmap_id));
+        let type0_id = self
+            .doc
+            .try_add_object(Object::Dictionary(type0))
+            .map_err(lopdf_error)?;
+        let font_name = self.attach_font_resource(page_id, type0_id)?;
+
+        let media_box = self.resolve_media_box(page_id)?;
+        let rotation = self.page_rotation(page_id)?;
+        let (a, b, c, d, e, f) = text_matrix(pos_norm, media_box, rotation);
+        let hex = build_glyph_hex(&glyphs);
+        let content = format!(
+            "q\n{r} {g} {b_col} rg\nBT\n/{font_name} {size} Tf\n{a} {b} {c} {d} {e} {f} Tm\n<{hex}> Tj\nET\nQ\n",
+            r = format_pdf_number(red),
+            g = format_pdf_number(green),
+            b_col = format_pdf_number(blue),
+            size = format_pdf_number(size_pt),
+            a = format_pdf_number(a),
+            b = format_pdf_number(b),
+            c = format_pdf_number(c),
+            d = format_pdf_number(d),
+            e = format_pdf_number(e),
+            f = format_pdf_number(f),
+        );
+        self.append_page_content(page_id, content.into_bytes())
+    }
+
     /// Writes the edited document atomically via a temporary sibling file.
     pub fn save(&mut self) -> Result<()> {
         let temp = unique_sibling_path(&self.path, "save");
@@ -696,6 +1106,7 @@ impl PdfEditSession {
             return Err(CoreError::Io(error));
         }
         self.doc = merged;
+        self.text_font_descriptor = None;
         Ok(())
     }
 }
@@ -766,6 +1177,50 @@ mod tests {
         assert_eq!(first.parent(), path.parent());
         assert_eq!(second.parent(), path.parent());
         assert!(first.file_name().is_some());
+    }
+
+    #[test]
+    fn text_matrix_counter_rotates_for_page_rotation() {
+        let media_box = (0.0, 0.0, 200.0, 400.0);
+        assert_eq!(
+            text_matrix((0.1, 0.2), media_box, 0),
+            (1.0, 0.0, 0.0, 1.0, 20.0, 320.0)
+        );
+        assert_eq!(
+            text_matrix((0.25, 0.5), media_box, 90),
+            (0.0, 1.0, -1.0, 0.0, 100.0, 100.0)
+        );
+        assert_eq!(
+            text_matrix((0.25, 0.5), media_box, 180),
+            (-1.0, 0.0, 0.0, -1.0, 150.0, 200.0)
+        );
+        assert_eq!(
+            text_matrix((0.25, 0.5), media_box, 270),
+            (0.0, -1.0, 1.0, 0.0, 100.0, 300.0)
+        );
+    }
+
+    #[test]
+    fn clamps_text_size_and_formats_pdf_numbers() {
+        assert_eq!(clamp_text_size(0.1), 4.0);
+        assert_eq!(clamp_text_size(1000.0), 200.0);
+        assert_eq!(clamp_text_size(f32::NAN), 14.0);
+        assert_eq!(format_pdf_number(0.5), "0.5");
+        assert_eq!(format_pdf_number(-0.0), "0");
+        assert_eq!(format_pdf_number(12.0), "12");
+    }
+
+    #[test]
+    fn to_unicode_cmap_groups_blocks_and_encodes_surrogate_pairs() {
+        let entries: Vec<(u16, char)> = (0..150u16)
+            .map(|index| (index + 1, char::from_u32(0x20 + u32::from(index)).unwrap()))
+            .collect();
+        let cmap = build_to_unicode_cmap(&entries);
+        assert_eq!(cmap.matches("beginbfchar").count(), 2);
+        assert!(cmap.contains("100 beginbfchar"));
+        assert!(cmap.contains("50 beginbfchar"));
+        let emoji = build_to_unicode_cmap(&[(7, '😀')]);
+        assert!(emoji.contains("<0007> <D83DDE00>"));
     }
 
     #[test]

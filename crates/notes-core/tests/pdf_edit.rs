@@ -133,6 +133,49 @@ fn annotations(doc: &LopdfDocument, page: u32) -> Vec<&Dictionary> {
     doc.get_page_annotations(page_id).unwrap()
 }
 
+fn name_of(object: &Object) -> String {
+    String::from_utf8_lossy(object.as_name().unwrap()).into_owned()
+}
+
+fn page_fonts(doc: &LopdfDocument, page: u32) -> Vec<(String, lopdf::ObjectId)> {
+    let page_id = *doc.get_pages().get(&page).unwrap();
+    let page_dict = doc.get_dictionary(page_id).unwrap();
+    let (_, resources) = doc
+        .dereference(page_dict.get(b"Resources").unwrap())
+        .unwrap();
+    let resources = resources.as_dict().unwrap();
+    let (_, fonts) = doc.dereference(resources.get(b"Font").unwrap()).unwrap();
+    let fonts = fonts.as_dict().unwrap();
+    fonts
+        .iter()
+        .map(|(name, value)| {
+            (
+                String::from_utf8_lossy(name).into_owned(),
+                value.as_reference().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn stream_text(doc: &LopdfDocument, id: lopdf::ObjectId) -> String {
+    let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+    let bytes = stream.get_plain_content().unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn pdf_text(path: &Path) -> Option<String> {
+    match std::process::Command::new("pdftotext")
+        .arg(path)
+        .arg("-")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        _ => None,
+    }
+}
+
 fn subtype(dictionary: &Dictionary) -> String {
     String::from_utf8_lossy(dictionary.get(b"Subtype").unwrap().as_name().unwrap()).into_owned()
 }
@@ -487,4 +530,210 @@ fn merge_pdf_concatenates_pages_or_reports_missing_tool() {
         session.merge_pdf(&dir.file("missing.pdf")),
         Err(CoreError::NotFound(_))
     ));
+}
+
+#[test]
+fn add_text_embeds_type0_font_and_extracts_turkish() {
+    let dir = TempDir::new("text");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 300.0, 500.0)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let phrase = "Merhaba Dünya Şğİıöç";
+    session
+        .add_text(1, (0.1, 0.2), phrase, 14.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let fonts = page_fonts(&doc, 1);
+    assert_eq!(fonts.len(), 2, "original F1 plus NotesText0");
+    let (font_name, font_id) = fonts
+        .iter()
+        .find(|(name, _)| name.starts_with("NotesText"))
+        .unwrap();
+    assert_eq!(font_name, "NotesText0");
+    let font = doc.get_dictionary(*font_id).unwrap();
+    assert_eq!(name_of(font.get(b"Type").unwrap()), "Font");
+    assert_eq!(name_of(font.get(b"Subtype").unwrap()), "Type0");
+    assert_eq!(name_of(font.get(b"Encoding").unwrap()), "Identity-H");
+    assert!(font.get(b"BaseFont").is_ok());
+    let descendant_id = font.get(b"DescendantFonts").unwrap().as_array().unwrap()[0]
+        .as_reference()
+        .unwrap();
+    let cid = doc.get_dictionary(descendant_id).unwrap();
+    assert_eq!(name_of(cid.get(b"Subtype").unwrap()), "CIDFontType2");
+    assert_eq!(name_of(cid.get(b"CIDToGIDMap").unwrap()), "Identity");
+    assert!(cid.get(b"W").unwrap().as_array().unwrap().len() >= 2);
+    let descriptor_id = cid.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+    let descriptor = doc.get_dictionary(descriptor_id).unwrap();
+    assert!(descriptor.get(b"FontBBox").is_ok());
+    assert!(descriptor.get(b"Ascent").is_ok());
+    assert!(descriptor.get(b"Descent").is_ok());
+    let file_id = descriptor
+        .get(b"FontFile2")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let font_stream = doc.get_object(file_id).unwrap().as_stream().unwrap();
+    let font_bytes = font_stream.get_plain_content().unwrap();
+    assert!(font_bytes.len() > 100_000, "full TTF should be embedded");
+    assert!(
+        font_bytes.starts_with(&[0x00, 0x01, 0x00, 0x00])
+            || font_bytes.starts_with(b"OTTO")
+            || font_bytes.starts_with(b"true")
+            || font_bytes.starts_with(b"ttcf"),
+        "FontFile2 should start with TrueType/OpenType magic"
+    );
+
+    let cmap_id = font.get(b"ToUnicode").unwrap().as_reference().unwrap();
+    let cmap = stream_text(&doc, cmap_id);
+    assert!(cmap.contains("beginbfchar"));
+    assert!(cmap.contains("endbfchar"));
+    for hex in ["015E", "011F", "0130", "0131", "00F6", "00FC", "00E7"] {
+        assert!(cmap.contains(hex), "missing {hex} in ToUnicode CMap");
+    }
+
+    let content = page_content(&doc, 1);
+    assert!(content.contains("BT"));
+    assert!(content.contains("/NotesText0 14 Tf"));
+    assert!(content.contains(" Tm"));
+    assert!(content.contains(" Tj"));
+    let start = content.find('<').unwrap();
+    let end = content[start..].find('>').unwrap() + start;
+    let hex = &content[start + 1..end];
+    assert_eq!(hex.len(), phrase.chars().count() * 4);
+    assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit()));
+
+    if let Some(text) = pdf_text(&path) {
+        assert!(
+            text.contains(phrase),
+            "pdftotext should extract the stamped text, got: {text:?}"
+        );
+    }
+    assert_eq!(notes_core::page_count(&path).unwrap(), 1);
+    let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&path, 1, 72)
+        .expect("stamped PDF should still render");
+    let png = fs::read(rendered).expect("read rendered PNG");
+    assert_eq!(&png[..4], b"\x89PNG");
+}
+
+#[test]
+fn multiple_add_text_calls_share_descriptor_and_extract_both() {
+    let dir = TempDir::new("text-multiple");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 300.0, 500.0)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_text(1, (0.1, 0.1), "Birinci metin", 12.0, (1.0, 0.0, 0.0))
+        .unwrap();
+    session
+        .add_text(1, (0.1, 0.5), "İkinci metin", 12.0, (0.0, 0.0, 1.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let fonts = page_fonts(&doc, 1);
+    let text_fonts: Vec<_> = fonts
+        .iter()
+        .filter(|(name, _)| name.starts_with("NotesText"))
+        .collect();
+    assert_eq!(text_fonts.len(), 2);
+    let mut descriptors = Vec::new();
+    for (_, font_id) in &text_fonts {
+        let font = doc.get_dictionary(*font_id).unwrap();
+        let cid_id = font.get(b"DescendantFonts").unwrap().as_array().unwrap()[0]
+            .as_reference()
+            .unwrap();
+        let cid = doc.get_dictionary(cid_id).unwrap();
+        descriptors.push(cid.get(b"FontDescriptor").unwrap().as_reference().unwrap());
+    }
+    assert_eq!(descriptors[0], descriptors[1]);
+
+    let content = page_content(&doc, 1);
+    assert!(content.contains("/NotesText0 12 Tf"));
+    assert!(content.contains("/NotesText1 12 Tf"));
+    assert!(content.contains("1 0 0 rg"));
+    assert!(content.contains("0 0 1 rg"));
+
+    if let Some(text) = pdf_text(&path) {
+        assert!(text.contains("Birinci metin"), "got: {text:?}");
+        assert!(text.contains("İkinci metin"), "got: {text:?}");
+    }
+}
+
+#[test]
+fn add_text_clamps_size_and_rejects_empty_or_invalid_page() {
+    let dir = TempDir::new("text-errors");
+    let path = dir.file("doc.pdf");
+    build_pdf(
+        &path,
+        &[page("P1", 200.0, 400.0), page("P2", 200.0, 400.0)],
+        false,
+    );
+    let mut session = PdfEditSession::open(&path).unwrap();
+    assert!(matches!(
+        session.add_text(1, (0.1, 0.1), "   ", 12.0, (0.0, 0.0, 0.0)),
+        Err(CoreError::Parse(_))
+    ));
+    assert!(matches!(
+        session.add_text(0, (0.1, 0.1), "x", 12.0, (0.0, 0.0, 0.0)),
+        Err(CoreError::InvalidPage(0))
+    ));
+    assert!(matches!(
+        session.add_text(3, (0.1, 0.1), "x", 12.0, (0.0, 0.0, 0.0)),
+        Err(CoreError::InvalidPage(3))
+    ));
+    session
+        .add_text(1, (0.1, 0.1), "small", 0.1, (2.0, -1.0, 0.5))
+        .unwrap();
+    session
+        .add_text(2, (0.1, 0.1), "large", 1000.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let content1 = page_content(&doc, 1);
+    assert!(content1.contains("/NotesText0 4 Tf"));
+    assert!(content1.contains("1 0 0.5 rg"));
+    let content2 = page_content(&doc, 2);
+    assert!(content2.contains("/NotesText0 200 Tf"));
+}
+
+#[test]
+fn add_text_handles_non_bmp_and_missing_glyphs_gracefully() {
+    let dir = TempDir::new("text-nonbmp");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 200.0, 400.0)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_text(1, (0.1, 0.1), "A😀B", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    assert!(page_content(&doc, 1).contains(" Tj"));
+    if let Some(text) = pdf_text(&path) {
+        assert!(text.contains('A'), "got: {text:?}");
+        assert!(text.contains('B'), "got: {text:?}");
+    }
+}
+
+#[test]
+fn add_text_on_rotated_page_uses_counter_rotated_matrix() {
+    let dir = TempDir::new("text-rotate");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[rotated_page("P1", 200.0, 400.0, 90)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_text(1, (0.25, 0.5), "Rot", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let content = page_content(&doc, 1);
+    assert!(
+        content.contains("0 1 -1 0 100 100 Tm"),
+        "rotated page should counter-rotate the text matrix: {content:?}"
+    );
 }

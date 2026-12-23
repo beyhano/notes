@@ -149,6 +149,12 @@ enum Modal {
         x: f32,
         y: f32,
     },
+    PdfText {
+        path: PathBuf,
+        page: usize,
+        x: f32,
+        y: f32,
+    },
 }
 
 pub struct AppShell {
@@ -270,6 +276,21 @@ impl AppShell {
                     if this.modal.is_none() && this.palette_input.is_none() {
                         this.open_text_modal(
                             Modal::PdfNote {
+                                path: path.clone(),
+                                page: *page,
+                                x: *x,
+                                y: *y,
+                            },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                PdfViewEvent::RequestText { path, page, x, y } => {
+                    if this.modal.is_none() && this.palette_input.is_none() {
+                        this.open_text_modal(
+                            Modal::PdfText {
                                 path: path.clone(),
                                 page: *page,
                                 x: *x,
@@ -1929,6 +1950,9 @@ impl AppShell {
             Modal::PdfNote { path, page, x, y } => {
                 self.add_pdf_note(path, page, (x, y), name, window, cx)
             }
+            Modal::PdfText { path, page, x, y } => {
+                self.add_pdf_text(path, page, (x, y), name, window, cx)
+            }
             Modal::DeleteConfirm { .. }
             | Modal::UnsavedCloseTab { .. }
             | Modal::UnsavedBulkClose { .. }
@@ -2170,6 +2194,27 @@ impl AppShell {
     ) {
         let edited = self.pdf_view.update(cx, |view, cx| {
             view.add_note_at(&path, page, position.0, position.1, &text, cx)
+        });
+        if edited {
+            self.modal = None;
+            self.prompt_input = None;
+            self.last_error = None;
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn add_pdf_text(
+        &mut self,
+        path: PathBuf,
+        page: usize,
+        position: (f32, f32),
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edited = self.pdf_view.update(cx, |view, cx| {
+            view.add_text_at(&path, page, position.0, position.1, &text, cx)
         });
         if edited {
             self.modal = None;
@@ -3373,6 +3418,10 @@ impl AppShell {
                 tr(language, TextKey::PdfNoteTitle).to_string(),
                 tr_args(language, TextKey::PdfNotePrompt, &[&page.to_string()]),
             ),
+            Modal::PdfText { page, .. } => (
+                tr(language, TextKey::PdfTextTitle).to_string(),
+                tr_args(language, TextKey::PdfTextPrompt, &[&page.to_string()]),
+            ),
         };
 
         let mut card = div()
@@ -3414,7 +3463,8 @@ impl AppShell {
             Modal::NewFile { .. }
             | Modal::NewFolder { .. }
             | Modal::Rename { .. }
-            | Modal::PdfNote { .. } => div()
+            | Modal::PdfNote { .. }
+            | Modal::PdfText { .. } => div()
                 .flex()
                 .flex_row()
                 .justify_end()
@@ -3431,7 +3481,7 @@ impl AppShell {
                     "modal-confirm",
                     if matches!(modal, Modal::Rename { .. }) {
                         tr(language, TextKey::Rename)
-                    } else if matches!(modal, Modal::PdfNote { .. }) {
+                    } else if matches!(modal, Modal::PdfNote { .. } | Modal::PdfText { .. }) {
                         tr(language, TextKey::AddButton)
                     } else {
                         tr(language, TextKey::Create)

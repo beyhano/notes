@@ -3543,6 +3543,7 @@ dependencies = [
  "markup5ever_rcdom",
  "pulldown-cmark",
  "quick-xml 0.43.0",
+ "ttf-parser",
  "zip",
 ]
 

@@ -43,6 +43,13 @@ pub enum PdfViewEvent {
         x: f32,
         y: f32,
     },
+    /// The user placed a text stamp at normalized page coordinates.
+    RequestText {
+        path: PathBuf,
+        page: usize,
+        x: f32,
+        y: f32,
+    },
     /// An edit completed and was saved; contains a translated status message.
     Edited(String),
 }
@@ -55,6 +62,7 @@ pub enum PdfTool {
     Highlight,
     Ink,
     Note,
+    Text,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +76,8 @@ const BOX_COLOR: (f32, f32, f32) = (0.9, 0.1, 0.1);
 const HIGHLIGHT_COLOR: (f32, f32, f32) = (1.0, 0.9, 0.0);
 const INK_COLOR: (f32, f32, f32) = (0.1, 0.2, 0.9);
 const NOTE_COLOR: (f32, f32, f32) = (1.0, 0.75, 0.0);
+const TEXT_COLOR: (f32, f32, f32) = (0.0, 0.0, 0.0);
+const TEXT_SIZE: f32 = 14.0;
 const INK_WIDTH: f32 = 2.0;
 const MIN_DRAW_NORM: f32 = 0.004;
 
@@ -566,6 +576,25 @@ impl PdfView {
         })
     }
 
+    pub fn add_text_at(
+        &mut self,
+        path: &Path,
+        page: usize,
+        x: f32,
+        y: f32,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_path.as_deref() != Some(path) {
+            return false;
+        }
+        let text = text.to_string();
+        self.run_edit(page, cx, move |session, page| {
+            session.add_text(page, (x, y), &text, TEXT_SIZE, TEXT_COLOR)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusTextAdded))
+        })
+    }
+
     fn on_page_mouse_down(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -584,6 +613,20 @@ impl PdfView {
                 self.tool = PdfTool::Select;
                 self.drawing = None;
                 cx.emit(PdfViewEvent::RequestNote {
+                    path,
+                    page: self.page,
+                    x: u,
+                    y: v,
+                });
+                cx.notify();
+            }
+            PdfTool::Text => {
+                let Some(path) = self.active_path.clone() else {
+                    return;
+                };
+                self.tool = PdfTool::Select;
+                self.drawing = None;
+                cx.emit(PdfViewEvent::RequestText {
                     path,
                     page: self.page,
                     x: u,
@@ -746,6 +789,10 @@ impl PdfView {
 
     fn on_tool_note_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.select_tool(PdfTool::Note, cx);
+    }
+
+    fn on_tool_text_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_tool(PdfTool::Text, cx);
     }
 
     /// Short page/zoom summary for the status bar while a PDF is active.
@@ -1030,6 +1077,15 @@ impl PdfView {
                 false,
                 theme,
                 cx.listener(Self::on_tool_note_click),
+            ))
+            .child(pdf_edit_button(
+                "pdf-tool-text",
+                tr(self.language, TextKey::PdfToolText).to_string(),
+                can_draw,
+                self.tool == PdfTool::Text,
+                false,
+                theme,
+                cx.listener(Self::on_tool_text_click),
             ))
     }
 }
