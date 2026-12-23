@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, Entity, FocusHandle,
-    Focusable, FontWeight, HighlightStyle, IntoElement, MouseButton, MouseDownEvent,
+    Focusable, FontWeight, HighlightStyle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, Rgba, SharedString,
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
@@ -2907,6 +2907,31 @@ impl AppShell {
         }
     }
 
+    fn on_app_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() || self.palette_input.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        if !matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
+            return;
+        }
+        let is_pdf = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.kind == FileKind::Pdf);
+        if !is_pdf {
+            return;
+        }
+        if self.pdf_view.read(cx).has_selected_stamp() {
+            self.pdf_view
+                .update(cx, |view, cx| view.delete_selected_stamp(cx));
+        }
+    }
+
     fn on_close_context_menu(
         &mut self,
         _: &CloseContextMenu,
@@ -4563,6 +4588,7 @@ impl Render for AppShell {
             .id("app-shell")
             .key_context("Notes")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_app_key_down))
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_new_file))

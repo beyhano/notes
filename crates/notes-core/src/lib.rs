@@ -24,7 +24,8 @@ pub use pdf::{
     page_count, parse_pdfinfo_pages,
 };
 pub use pdf_edit::{
-    PdfEditSession, RectKind, map_normalized_point, normalize_rotation, text_matrix, validate_page,
+    PdfEditSession, PdfTextStamp, RectKind, map_normalized_point, normalize_rotation, text_matrix,
+    validate_page,
 };
 pub use workspace::{
     DirEntry, LocalFsBackend, MAX_BINARY_FILE_BYTES, MAX_TEXT_FILE_BYTES, READ_HARD_LIMIT_BYTES,

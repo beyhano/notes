@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, EventEmitter,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, Stateful, StyledImage, Window, canvas, div, fill, img, point, px, size,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div,
+    EventEmitter, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, Stateful, StyledImage, Window, canvas, div, fill, img,
+    outline, point, px, size,
 };
 use notes_core::{
-    CoreError, DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfEditSession, PdfRenderer, RectKind, clamp_dpi,
-    page_count,
+    CoreError, DEFAULT_DPI, MAX_DPI, MIN_DPI, PdfEditSession, PdfRenderer, PdfTextStamp, RectKind,
+    clamp_dpi, page_count,
 };
 
 use crate::i18n::{Language, TextKey, tr, tr_args};
@@ -72,6 +73,33 @@ struct DrawingState {
     points: Vec<(f32, f32)>,
 }
 
+#[derive(Clone, Debug)]
+struct StampDrag {
+    id: u32,
+    pointer_start: (f32, f32),
+    original_pos: (f32, f32),
+    current_pos: (f32, f32),
+}
+
+fn point_in_stamp_rect(u: f32, v: f32, rect: (f32, f32, f32, f32), padding: f32) -> bool {
+    u >= rect.0 - padding && u <= rect.2 + padding && v >= rect.1 - padding && v <= rect.3 + padding
+}
+
+fn translate_stamp_rect(rect: (f32, f32, f32, f32), delta: (f32, f32)) -> (f32, f32, f32, f32) {
+    (
+        rect.0 + delta.0,
+        rect.1 + delta.1,
+        rect.2 + delta.0,
+        rect.3 + delta.1,
+    )
+}
+
+fn read_page_text_stamps(abs_path: &Path, page: usize) -> Vec<PdfTextStamp> {
+    PdfEditSession::open(abs_path)
+        .and_then(|session| session.list_text_stamps(page))
+        .unwrap_or_default()
+}
+
 const BOX_COLOR: (f32, f32, f32) = (0.9, 0.1, 0.1);
 const HIGHLIGHT_COLOR: (f32, f32, f32) = (1.0, 0.9, 0.0);
 const INK_COLOR: (f32, f32, f32) = (0.1, 0.2, 0.9);
@@ -80,6 +108,8 @@ const TEXT_COLOR: (f32, f32, f32) = (0.0, 0.0, 0.0);
 const TEXT_SIZE: f32 = 14.0;
 const INK_WIDTH: f32 = 2.0;
 const MIN_DRAW_NORM: f32 = 0.004;
+const STAMP_HIT_PADDING: f32 = 0.012;
+const STAMP_MOVE_THRESHOLD: f32 = 0.0005;
 
 /// Clamps a 1-based page number into `1..=page_count`. With no pages loaded,
 /// returns 1.
@@ -189,6 +219,9 @@ pub struct PdfView {
     language: Language,
     tool: PdfTool,
     drawing: Option<DrawingState>,
+    text_stamps: Vec<PdfTextStamp>,
+    selected_stamp: Option<u32>,
+    stamp_drag: Option<StampDrag>,
     generation: u64,
     renderer: PdfRenderer,
 }
@@ -208,6 +241,9 @@ impl PdfView {
             language,
             tool: PdfTool::Select,
             drawing: None,
+            text_stamps: Vec::new(),
+            selected_stamp: None,
+            stamp_drag: None,
             generation: 0,
             renderer: PdfRenderer::with_default_cache(),
         }
@@ -238,6 +274,9 @@ impl PdfView {
         self.failure = None;
         self.tool = PdfTool::Select;
         self.drawing = None;
+        self.text_stamps.clear();
+        self.selected_stamp = None;
+        self.stamp_drag = None;
         cx.emit(PdfViewEvent::Cleared);
         cx.notify();
     }
@@ -264,6 +303,9 @@ impl PdfView {
         self.failure = None;
         self.tool = PdfTool::Select;
         self.drawing = None;
+        self.text_stamps.clear();
+        self.selected_stamp = None;
+        self.stamp_drag = None;
         cx.emit(PdfViewEvent::Cleared);
 
         let abs_path = workspace_root.join(&pdf_path);
@@ -276,7 +318,8 @@ impl PdfView {
                 .spawn(async move {
                     let pages = page_count(&abs_path)?;
                     let rendered = renderer.render_page(&abs_path, 1, dpi)?;
-                    Ok::<_, CoreError>((pages, rendered))
+                    let stamps = read_page_text_stamps(&abs_path, 1);
+                    Ok::<_, CoreError>((pages, rendered, stamps))
                 })
                 .await;
             this.update(cx, move |this, cx| {
@@ -288,12 +331,15 @@ impl PdfView {
                 }
                 this.loading = false;
                 match result {
-                    Ok((pages, rendered)) => {
+                    Ok((pages, rendered, stamps)) => {
                         let page_count = pages.max(1);
                         this.page_count = page_count;
                         this.page = 1;
                         this.rendered_path = Some(rendered);
                         this.failure = None;
+                        this.text_stamps = stamps;
+                        this.selected_stamp = None;
+                        this.stamp_drag = None;
                         cx.emit(PdfViewEvent::Loaded {
                             page: 1,
                             page_count,
@@ -306,6 +352,9 @@ impl PdfView {
                         this.page_count = 0;
                         this.rendered_path = None;
                         this.failure = Some(failure);
+                        this.text_stamps.clear();
+                        this.selected_stamp = None;
+                        this.stamp_drag = None;
                         cx.emit(PdfViewEvent::Error(message));
                     }
                 }
@@ -328,6 +377,7 @@ impl PdfView {
         self.loading = true;
         self.failure = None;
         self.drawing = None;
+        self.stamp_drag = None;
         let desired_page = self.page;
         let dpi = self.dpi;
         let abs_path = workspace_root.join(&pdf_path);
@@ -341,7 +391,8 @@ impl PdfView {
                     let page_count = pages.max(1);
                     let target = clamp_page(desired_page, page_count);
                     let rendered = renderer.render_page(&abs_path, target, dpi)?;
-                    Ok::<_, CoreError>((page_count, target, rendered))
+                    let stamps = read_page_text_stamps(&abs_path, target);
+                    Ok::<_, CoreError>((page_count, target, rendered, stamps))
                 })
                 .await;
             this.update(cx, move |this, cx| {
@@ -353,11 +404,19 @@ impl PdfView {
                 }
                 this.loading = false;
                 match result {
-                    Ok((page_count, target, rendered)) => {
+                    Ok((page_count, target, rendered, stamps)) => {
                         this.page_count = page_count;
                         this.page = target;
                         this.rendered_path = Some(rendered);
                         this.failure = None;
+                        this.text_stamps = stamps;
+                        this.stamp_drag = None;
+                        if this
+                            .selected_stamp
+                            .is_some_and(|id| !this.text_stamps.iter().any(|s| s.id == id))
+                        {
+                            this.selected_stamp = None;
+                        }
                         cx.emit(PdfViewEvent::Loaded {
                             page: target,
                             page_count,
@@ -370,6 +429,9 @@ impl PdfView {
                         this.page_count = 0;
                         this.rendered_path = None;
                         this.failure = Some(failure);
+                        this.text_stamps.clear();
+                        this.selected_stamp = None;
+                        this.stamp_drag = None;
                         cx.emit(PdfViewEvent::Error(message));
                     }
                 }
@@ -405,6 +467,8 @@ impl PdfView {
         if target != self.page || self.failure.is_some() {
             self.page = target;
             self.drawing = None;
+            self.selected_stamp = None;
+            self.stamp_drag = None;
             self.render_current(cx);
         }
     }
@@ -455,10 +519,15 @@ impl PdfView {
         self.drawing = None;
     }
 
-    /// Cancels any in-progress drawing and returns to the Select tool.
+    /// Cancels any in-progress drawing/selection and returns to the Select tool.
     pub fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
-        let changed = self.drawing.take().is_some() || self.tool != PdfTool::Select;
+        let changed = self.drawing.take().is_some()
+            || self.tool != PdfTool::Select
+            || self.selected_stamp.is_some()
+            || self.stamp_drag.is_some();
         self.tool = PdfTool::Select;
+        self.selected_stamp = None;
+        self.stamp_drag = None;
         if changed {
             cx.notify();
         }
@@ -467,7 +536,15 @@ impl PdfView {
     fn select_tool(&mut self, tool: PdfTool, cx: &mut Context<Self>) {
         self.tool = tool;
         self.drawing = None;
+        if tool != PdfTool::Select {
+            self.selected_stamp = None;
+            self.stamp_drag = None;
+        }
         cx.notify();
+    }
+
+    pub fn has_selected_stamp(&self) -> bool {
+        self.selected_stamp.is_some()
     }
 
     fn run_edit<F>(&mut self, edit_page: usize, cx: &mut Context<Self>, edit: F) -> bool
@@ -659,6 +736,40 @@ impl PdfView {
         })
     }
 
+    fn move_stamp(&mut self, id: u32, new_pos: (f32, f32), cx: &mut Context<Self>) {
+        let page = self.page;
+        let moved = self.run_edit(page, cx, move |session, page| {
+            session.move_text_stamp(page, id, new_pos)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusTextMoved))
+        });
+        if moved {
+            self.selected_stamp = Some(id);
+            self.stamp_drag = None;
+            cx.notify();
+        }
+    }
+
+    /// Deletes the currently selected text stamp, if any.
+    pub fn delete_selected_stamp(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_stamp else {
+            return;
+        };
+        let page = self.page;
+        let deleted = self.run_edit(page, cx, move |session, page| {
+            session.delete_text_stamp(page, id)?;
+            Ok((session.page_count(), None, TextKey::PdfStatusTextRemoved))
+        });
+        if deleted {
+            self.selected_stamp = None;
+            self.stamp_drag = None;
+            cx.notify();
+        }
+    }
+
+    fn on_delete_text_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_selected_stamp(cx);
+    }
+
     fn on_page_mouse_down(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -669,7 +780,27 @@ impl PdfView {
             return;
         };
         match self.tool {
-            PdfTool::Select => {}
+            PdfTool::Select => {
+                let hit = self
+                    .text_stamps
+                    .iter()
+                    .rev()
+                    .find(|stamp| point_in_stamp_rect(u, v, stamp.rect_norm, STAMP_HIT_PADDING))
+                    .cloned();
+                if let Some(stamp) = hit {
+                    self.selected_stamp = Some(stamp.id);
+                    self.stamp_drag = Some(StampDrag {
+                        id: stamp.id,
+                        pointer_start: (u, v),
+                        original_pos: stamp.pos_norm,
+                        current_pos: stamp.pos_norm,
+                    });
+                } else {
+                    self.selected_stamp = None;
+                    self.stamp_drag = None;
+                }
+                cx.notify();
+            }
             PdfTool::Note => {
                 let Some(path) = self.active_path.clone() else {
                     return;
@@ -721,6 +852,20 @@ impl PdfView {
         dragging: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.stamp_drag.as_mut() {
+            if !dragging {
+                return;
+            }
+            let Some((u, v)) = normalized_pointer(bounds, position) else {
+                return;
+            };
+            drag.current_pos = (
+                (drag.original_pos.0 + (u - drag.pointer_start.0)).clamp(0.0, 1.0),
+                (drag.original_pos.1 + (v - drag.pointer_start.1)).clamp(0.0, 1.0),
+            );
+            cx.notify();
+            return;
+        }
         if self.drawing.is_none() {
             return;
         }
@@ -755,6 +900,24 @@ impl PdfView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.stamp_drag.take() {
+            let final_pos = match normalized_pointer(bounds, position) {
+                Some((u, v)) => (
+                    (drag.original_pos.0 + (u - drag.pointer_start.0)).clamp(0.0, 1.0),
+                    (drag.original_pos.1 + (v - drag.pointer_start.1)).clamp(0.0, 1.0),
+                ),
+                None => drag.current_pos,
+            };
+            let moved = (final_pos.0 - drag.original_pos.0).abs() > STAMP_MOVE_THRESHOLD
+                || (final_pos.1 - drag.original_pos.1).abs() > STAMP_MOVE_THRESHOLD;
+            self.selected_stamp = Some(drag.id);
+            if moved {
+                self.move_stamp(drag.id, final_pos, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         let tool = self.tool;
         let Some(mut drawing) = self.drawing.take() else {
             return;
@@ -894,7 +1057,11 @@ impl PdfView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { renderer.render_page(&abs_path, page, dpi) })
+                .spawn(async move {
+                    let rendered = renderer.render_page(&abs_path, page, dpi);
+                    let stamps = read_page_text_stamps(&abs_path, page);
+                    (rendered, stamps)
+                })
                 .await;
             this.update(cx, move |this, cx| {
                 if generation != this.generation {
@@ -904,7 +1071,15 @@ impl PdfView {
                     return;
                 }
                 this.loading = false;
-                match result {
+                let (rendered_result, stamps) = result;
+                this.text_stamps = stamps;
+                if this
+                    .selected_stamp
+                    .is_some_and(|id| !this.text_stamps.iter().any(|s| s.id == id))
+                {
+                    this.selected_stamp = None;
+                }
+                match rendered_result {
                     Ok(rendered) => {
                         this.rendered_path = Some(rendered);
                         this.failure = None;
@@ -1151,6 +1326,16 @@ impl PdfView {
                 theme,
                 cx.listener(Self::on_tool_text_click),
             ))
+            .child(separator())
+            .child(pdf_edit_button(
+                "pdf-delete-text",
+                tr(self.language, TextKey::PdfDeleteText).to_string(),
+                can_edit && self.selected_stamp.is_some(),
+                false,
+                true,
+                theme,
+                cx.listener(Self::on_delete_text_click),
+            ))
     }
 }
 
@@ -1289,49 +1474,110 @@ impl Render for PdfView {
             let overlay = canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
-                    let (drawing, tool) = {
+                    let (drawing, tool, stamps, selected, drag) = {
                         let view = entity_for_canvas.read(cx);
-                        (view.drawing.clone(), view.tool)
+                        (
+                            view.drawing.clone(),
+                            view.tool,
+                            view.text_stamps.clone(),
+                            view.selected_stamp,
+                            view.stamp_drag.clone(),
+                        )
                     };
-                    if let Some(drawing) = drawing {
-                        let width = bounds.size.width.as_f32();
-                        let height = bounds.size.height.as_f32();
-                        if width > 0.0 && height > 0.0 {
-                            match tool {
-                                PdfTool::Box | PdfTool::Highlight => {
-                                    let x0 = drawing.start.0.min(drawing.current.0);
-                                    let y0 = drawing.start.1.min(drawing.current.1);
-                                    let x1 = drawing.start.0.max(drawing.current.0);
-                                    let y1 = drawing.start.1.max(drawing.current.1);
-                                    let rect_bounds = Bounds::new(
-                                        point(
-                                            px(bounds.left().as_f32() + x0 * width),
-                                            px(bounds.top().as_f32() + y0 * height),
-                                        ),
-                                        size(px((x1 - x0) * width), px((y1 - y0) * height)),
-                                    );
-                                    window
-                                        .paint_quad(fill(rect_bounds, theme.accent.opacity(0.25)));
-                                }
-                                PdfTool::Ink if drawing.points.len() >= 2 => {
-                                    let mut builder = PathBuilder::stroke(px(2.0));
-                                    for (index, (u, v)) in drawing.points.iter().enumerate() {
-                                        let target = point(
-                                            px(bounds.left().as_f32() + u * width),
-                                            px(bounds.top().as_f32() + v * height),
-                                        );
-                                        if index == 0 {
-                                            builder.move_to(target);
-                                        } else {
-                                            builder.line_to(target);
-                                        }
-                                    }
-                                    if let Ok(path) = builder.build() {
-                                        window.paint_path(path, theme.accent);
-                                    }
-                                }
-                                _ => {}
+                    let width = bounds.size.width.as_f32();
+                    let height = bounds.size.height.as_f32();
+                    if tool == PdfTool::Select && width > 0.0 && height > 0.0 {
+                        for stamp in &stamps {
+                            let mut rect = stamp.rect_norm;
+                            if let Some(drag) = drag.as_ref().filter(|drag| drag.id == stamp.id) {
+                                rect = translate_stamp_rect(
+                                    rect,
+                                    (
+                                        drag.current_pos.0 - drag.original_pos.0,
+                                        drag.current_pos.1 - drag.original_pos.1,
+                                    ),
+                                );
                             }
+                            let x0 = rect.0.clamp(0.0, 1.0);
+                            let y0 = rect.1.clamp(0.0, 1.0);
+                            let x1 = rect.2.clamp(0.0, 1.0);
+                            let y1 = rect.3.clamp(0.0, 1.0);
+                            if x1 <= x0 || y1 <= y0 {
+                                continue;
+                            }
+                            let stamp_bounds = Bounds::new(
+                                point(
+                                    px(bounds.left().as_f32() + x0 * width),
+                                    px(bounds.top().as_f32() + y0 * height),
+                                ),
+                                size(px((x1 - x0) * width), px((y1 - y0) * height)),
+                            );
+                            if selected == Some(stamp.id) {
+                                window.paint_quad(fill(stamp_bounds, theme.accent.opacity(0.10)));
+                                window.paint_quad(outline(
+                                    stamp_bounds,
+                                    theme.accent,
+                                    BorderStyle::default(),
+                                ));
+                                let handle = 4.0;
+                                for (hx, hy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                                    let center_x = bounds.left().as_f32() + hx * width;
+                                    let center_y = bounds.top().as_f32() + hy * height;
+                                    let handle_bounds = Bounds::new(
+                                        point(
+                                            px(center_x - handle / 2.0),
+                                            px(center_y - handle / 2.0),
+                                        ),
+                                        size(px(handle), px(handle)),
+                                    );
+                                    window.paint_quad(fill(handle_bounds, theme.accent));
+                                }
+                            } else {
+                                window.paint_quad(outline(
+                                    stamp_bounds,
+                                    theme.muted_text.opacity(0.55),
+                                    BorderStyle::default(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(drawing) = drawing
+                        && width > 0.0
+                        && height > 0.0
+                    {
+                        match tool {
+                            PdfTool::Box | PdfTool::Highlight => {
+                                let x0 = drawing.start.0.min(drawing.current.0);
+                                let y0 = drawing.start.1.min(drawing.current.1);
+                                let x1 = drawing.start.0.max(drawing.current.0);
+                                let y1 = drawing.start.1.max(drawing.current.1);
+                                let rect_bounds = Bounds::new(
+                                    point(
+                                        px(bounds.left().as_f32() + x0 * width),
+                                        px(bounds.top().as_f32() + y0 * height),
+                                    ),
+                                    size(px((x1 - x0) * width), px((y1 - y0) * height)),
+                                );
+                                window.paint_quad(fill(rect_bounds, theme.accent.opacity(0.25)));
+                            }
+                            PdfTool::Ink if drawing.points.len() >= 2 => {
+                                let mut builder = PathBuilder::stroke(px(2.0));
+                                for (index, (u, v)) in drawing.points.iter().enumerate() {
+                                    let target = point(
+                                        px(bounds.left().as_f32() + u * width),
+                                        px(bounds.top().as_f32() + v * height),
+                                    );
+                                    if index == 0 {
+                                        builder.move_to(target);
+                                    } else {
+                                        builder.line_to(target);
+                                    }
+                                }
+                                if let Ok(path) = builder.build() {
+                                    window.paint_path(path, theme.accent);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     let entity_down = entity_for_canvas.clone();
@@ -1433,6 +1679,26 @@ impl Render for PdfView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_hit_testing_uses_padded_rect() {
+        let rect = (0.2, 0.3, 0.5, 0.4);
+        assert!(point_in_stamp_rect(0.2, 0.3, rect, 0.01));
+        assert!(point_in_stamp_rect(0.51, 0.41, rect, 0.012));
+        assert!(!point_in_stamp_rect(0.55, 0.45, rect, 0.012));
+    }
+
+    #[test]
+    fn stamp_rect_translation_moves_all_edges() {
+        let moved = translate_stamp_rect((0.1, 0.2, 0.3, 0.4), (0.05, -0.05));
+        let expected = (0.15, 0.15, 0.35, 0.35);
+        for (actual, expected) in [moved.0, moved.1, moved.2, moved.3]
+            .into_iter()
+            .zip([expected.0, expected.1, expected.2, expected.3])
+        {
+            assert!((actual - expected).abs() < 1e-6, "{moved:?}");
+        }
+    }
 
     #[test]
     fn clamp_page_handles_zero_and_out_of_range() {

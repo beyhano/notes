@@ -27,6 +27,7 @@ const TEXT_MIN_SIZE: f32 = 4.0;
 const TEXT_MAX_SIZE: f32 = 200.0;
 const DEFAULT_TEXT_SIZE: f32 = 14.0;
 const TEXT_FONT_RESOURCE_PREFIX: &str = "NotesText";
+const TEXT_STAMPS_KEY: &[u8] = b"NotesTextStamps";
 
 fn parse_error(message: impl AsRef<str>) -> CoreError {
     let text = message.as_ref();
@@ -86,6 +87,15 @@ pub fn map_normalized_point(
     (x0 + rx, y0 + ry)
 }
 
+fn text_orientation(rotation: i32) -> (f32, f32, f32, f32) {
+    match normalize_rotation(rotation) {
+        90 => (0.0, 1.0, -1.0, 0.0),
+        180 => (-1.0, 0.0, 0.0, -1.0),
+        270 => (0.0, -1.0, 1.0, 0.0),
+        _ => (1.0, 0.0, 0.0, 1.0),
+    }
+}
+
 /// Computes the PDF text matrix `(a, b, c, d, e, f)` for a normalized
 /// displayed-page anchor (left baseline, top-left origin) so text appears
 /// upright and horizontal after the page `/Rotate` is applied.
@@ -94,13 +104,68 @@ pub fn text_matrix(
     media_box: (f32, f32, f32, f32),
     rotation: i32,
 ) -> (f32, f32, f32, f32, f32, f32) {
+    let (a, b, c, d) = text_orientation(rotation);
     let (e, f) = map_normalized_point(pos_norm, media_box, rotation);
+    (a, b, c, d, e, f)
+}
+
+/// Maps a PDF user-space point back to normalized displayed-page coordinates
+/// (0..1, top-left origin) for a page with the given MediaBox and `/Rotate`.
+fn unmap_normalized_point(
+    point: (f32, f32),
+    media_box: (f32, f32, f32, f32),
+    rotation: i32,
+) -> (f32, f32) {
+    let (x0, y0, x1, y1) = media_box;
+    let width = (x1 - x0).max(f32::EPSILON);
+    let height = (y1 - y0).max(f32::EPSILON);
+    let rx = (point.0 - x0) / width;
+    let ry = (point.1 - y0) / height;
     match normalize_rotation(rotation) {
-        90 => (0.0, 1.0, -1.0, 0.0, e, f),
-        180 => (-1.0, 0.0, 0.0, -1.0, e, f),
-        270 => (0.0, -1.0, 1.0, 0.0, e, f),
-        _ => (1.0, 0.0, 0.0, 1.0, e, f),
+        90 => (ry, rx),
+        180 => (1.0 - rx, ry),
+        270 => (1.0 - ry, 1.0 - rx),
+        _ => (rx, 1.0 - ry),
     }
+}
+
+fn parse_color_object(object: &Object) -> Option<(f32, f32, f32)> {
+    let array = object.as_array().ok()?;
+    if array.len() < 3 {
+        return None;
+    }
+    let mut color = [0.0f32; 3];
+    for (slot, value) in color.iter_mut().zip(array.iter()) {
+        *slot = value.as_float_f64().ok()? as f32;
+    }
+    Some((
+        finite(color[0], 0.0).clamp(0.0, 1.0),
+        finite(color[1], 0.0).clamp(0.0, 1.0),
+        finite(color[2], 0.0).clamp(0.0, 1.0),
+    ))
+}
+
+fn build_text_content(
+    font_name: &str,
+    size_pt: f32,
+    color: (f32, f32, f32),
+    matrix: (f32, f32, f32, f32, f32, f32),
+    hex: &str,
+) -> String {
+    let (a, b, c, d, e, f) = matrix;
+    format!(
+        "q\n{r} {g} {b_col} rg\nBT\n/{font_name} {size} Tf\n{a} {b} {c} {d} {e} {f} Tm\n<{hex}> Tj\nET\nQ\n",
+        r = format_pdf_number(color.0),
+        g = format_pdf_number(color.1),
+        b_col = format_pdf_number(color.2),
+        size = format_pdf_number(size_pt),
+        a = format_pdf_number(a),
+        b = format_pdf_number(b),
+        c = format_pdf_number(c),
+        d = format_pdf_number(d),
+        e = format_pdf_number(e),
+        f = format_pdf_number(f),
+    )
 }
 
 fn clamp_text_size(size_pt: f32) -> f32 {
@@ -454,6 +519,19 @@ fn flatten_page_tree(document: &mut LopdfDocument) -> Result<(ObjectId, Vec<Obje
 pub enum RectKind {
     Box,
     Highlight,
+}
+
+/// A text stamp recorded in page metadata, with displayed normalized geometry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfTextStamp {
+    pub id: u32,
+    pub text: String,
+    /// Displayed normalized baseline anchor (0..1, top-left origin).
+    pub pos_norm: (f32, f32),
+    /// Displayed normalized bounding box `(x0, y0, x1, y1)`.
+    pub rect_norm: (f32, f32, f32, f32),
+    pub size_pt: f32,
+    pub color: (f32, f32, f32),
 }
 
 /// Editable PDF session backed by `lopdf`.
@@ -843,7 +921,7 @@ impl PdfEditSession {
         self.add_annotation(page_id, annotation)
     }
 
-    fn append_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
+    fn append_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<ObjectId> {
         let content_id = self
             .doc
             .try_add_object(Object::Stream(Stream::new(Dictionary::new(), content)))
@@ -863,7 +941,7 @@ impl PdfEditSession {
             && let Some(Object::Array(array)) = self.doc.objects.get_mut(&array_id)
         {
             array.push(Object::Reference(content_id));
-            return Ok(());
+            return Ok(content_id);
         }
         let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
         match page.get_mut(b"Contents") {
@@ -884,7 +962,7 @@ impl PdfEditSession {
                 );
             }
         }
-        Ok(())
+        Ok(content_id)
     }
 
     fn attach_font_resource(&mut self, page_id: ObjectId, font_id: ObjectId) -> Result<String> {
@@ -919,6 +997,288 @@ impl PdfEditSession {
         let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
         page.set("Resources", Object::Dictionary(resources));
         Ok(font_name)
+    }
+
+    fn page_stamp_array(&self, page_id: ObjectId) -> Result<Vec<Object>> {
+        let page = self.doc.get_dictionary(page_id).map_err(lopdf_error)?;
+        let Ok(object) = page.get(TEXT_STAMPS_KEY) else {
+            return Ok(Vec::new());
+        };
+        let resolved = match object {
+            Object::Reference(id) => match self.doc.objects.get(id) {
+                Some(value) => value,
+                None => return Ok(Vec::new()),
+            },
+            other => other,
+        };
+        match resolved {
+            Object::Array(array) => Ok(array.clone()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn set_page_stamp_array(&mut self, page_id: ObjectId, stamps: Vec<Object>) -> Result<()> {
+        let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+        if stamps.is_empty() {
+            page.remove(TEXT_STAMPS_KEY);
+        } else {
+            page.set(TEXT_STAMPS_KEY, Object::Array(stamps));
+        }
+        Ok(())
+    }
+
+    fn resolve_stamp_dictionary<'a>(&'a self, object: &'a Object) -> Option<&'a Dictionary> {
+        match object {
+            Object::Dictionary(dict) => Some(dict),
+            Object::Reference(id) => self
+                .doc
+                .objects
+                .get(id)
+                .and_then(|value| value.as_dict().ok()),
+            _ => None,
+        }
+    }
+
+    fn stamp_id(dict: &Dictionary) -> Option<u32> {
+        let value = dict.get(b"Id").ok()?.as_i64().ok()?;
+        u32::try_from(value).ok()
+    }
+
+    fn next_text_stamp_id(&self) -> Result<u32> {
+        let mut max_id = 0u32;
+        for page_id in self.doc.get_pages().values() {
+            for object in self.page_stamp_array(*page_id)? {
+                if let Some(dict) = self.resolve_stamp_dictionary(&object)
+                    && let Some(id) = Self::stamp_id(dict)
+                {
+                    max_id = max_id.max(id);
+                }
+            }
+        }
+        max_id
+            .checked_add(1)
+            .ok_or_else(|| parse_error("text stamp id overflow"))
+    }
+
+    fn empty_content_stream_id(&mut self) -> Result<ObjectId> {
+        self.doc
+            .try_add_object(Object::Stream(Stream::new(Dictionary::new(), Vec::new())))
+            .map_err(lopdf_error)
+    }
+
+    fn remove_page_content_stream(&mut self, page_id: ObjectId, stream_id: ObjectId) -> Result<()> {
+        let contents = self
+            .doc
+            .get_dictionary(page_id)
+            .map_err(lopdf_error)?
+            .get(b"Contents")
+            .ok()
+            .cloned();
+        let Some(contents) = contents else {
+            return Ok(());
+        };
+        match contents {
+            Object::Reference(id) => {
+                let is_array = matches!(self.doc.objects.get(&id), Some(Object::Array(_)));
+                if is_array {
+                    let mut emptied = false;
+                    if let Some(Object::Array(array)) = self.doc.objects.get_mut(&id) {
+                        array.retain(|object| object.as_reference().ok() != Some(stream_id));
+                        emptied = array.is_empty();
+                    }
+                    if emptied {
+                        let empty_id = self.empty_content_stream_id()?;
+                        let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+                        page.set("Contents", Object::Reference(empty_id));
+                    }
+                } else if id == stream_id {
+                    let empty_id = self.empty_content_stream_id()?;
+                    let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+                    page.set("Contents", Object::Reference(empty_id));
+                }
+            }
+            Object::Array(mut array) => {
+                array.retain(|object| object.as_reference().ok() != Some(stream_id));
+                if array.is_empty() {
+                    let empty_id = self.empty_content_stream_id()?;
+                    let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+                    page.set("Contents", Object::Reference(empty_id));
+                } else {
+                    let page = self.doc.get_dictionary_mut(page_id).map_err(lopdf_error)?;
+                    page.set("Contents", Object::Array(array));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse_text_stamp(
+        &self,
+        object: &Object,
+        media_box: (f32, f32, f32, f32),
+        current_rotation: i32,
+    ) -> Option<PdfTextStamp> {
+        let dict = self.resolve_stamp_dictionary(object)?;
+        let id = Self::stamp_id(dict)?;
+        let text = lopdf::decode_text_string(dict.get(b"Text").ok()?).ok()?;
+        let x = dict.get(b"X").ok()?.as_float_f64().ok()? as f32;
+        let y = dict.get(b"Y").ok()?.as_float_f64().ok()? as f32;
+        let size_pt = dict.get(b"Size").ok()?.as_float_f64().ok()? as f32;
+        let width = dict.get(b"Width").ok()?.as_float_f64().ok()? as f32;
+        let height = dict
+            .get(b"Height")
+            .ok()
+            .and_then(|value| value.as_float_f64().ok())
+            .map(|value| value as f32)
+            .unwrap_or(size_pt * 1.2);
+        if !x.is_finite()
+            || !y.is_finite()
+            || !size_pt.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+        {
+            return None;
+        }
+        let color = dict
+            .get(b"Color")
+            .ok()
+            .and_then(parse_color_object)
+            .unwrap_or((0.0, 0.0, 0.0));
+        let creation_rotation = dict
+            .get(b"Rotate")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .map(|value| normalize_rotation(value as i32))
+            .unwrap_or(0);
+        let (a, b, c, d) = text_orientation(creation_rotation);
+        let p0 = (x, y);
+        let p1 = (x + a * width, y + b * width);
+        let up = (c * height, d * height);
+        let p2 = (p1.0 + up.0, p1.1 + up.1);
+        let p3 = (p0.0 + up.0, p0.1 + up.1);
+        let n0 = unmap_normalized_point(p0, media_box, current_rotation);
+        let n1 = unmap_normalized_point(p1, media_box, current_rotation);
+        let n2 = unmap_normalized_point(p2, media_box, current_rotation);
+        let n3 = unmap_normalized_point(p3, media_box, current_rotation);
+        let min_x = n0.0.min(n1.0).min(n2.0).min(n3.0);
+        let min_y = n0.1.min(n1.1).min(n2.1).min(n3.1);
+        let max_x = n0.0.max(n1.0).max(n2.0).max(n3.0);
+        let max_y = n0.1.max(n1.1).max(n2.1).max(n3.1);
+        Some(PdfTextStamp {
+            id,
+            text,
+            pos_norm: unmap_normalized_point((x, y), media_box, current_rotation),
+            rect_norm: (min_x, min_y, max_x, max_y),
+            size_pt,
+            color,
+        })
+    }
+
+    /// Lists text stamps recorded on the page, with displayed normalized
+    /// coordinates. Malformed metadata entries are ignored.
+    pub fn list_text_stamps(&self, page: usize) -> Result<Vec<PdfTextStamp>> {
+        let page_id = self.page_id(page)?;
+        let media_box = self.resolve_media_box(page_id)?;
+        let current_rotation = self.page_rotation(page_id)?;
+        let stamps = self.page_stamp_array(page_id)?;
+        Ok(stamps
+            .iter()
+            .filter_map(|object| self.parse_text_stamp(object, media_box, current_rotation))
+            .collect())
+    }
+
+    /// Moves a text stamp to a new displayed normalized anchor, rewriting its
+    /// content stream and metadata (counter-rotating for the current page
+    /// rotation).
+    pub fn move_text_stamp(
+        &mut self,
+        page: usize,
+        id: u32,
+        new_pos_norm: (f32, f32),
+    ) -> Result<()> {
+        let page_id = self.page_id(page)?;
+        let mut stamps = self.page_stamp_array(page_id)?;
+        let index = stamps
+            .iter()
+            .position(|object| {
+                self.resolve_stamp_dictionary(object)
+                    .and_then(Self::stamp_id)
+                    == Some(id)
+            })
+            .ok_or_else(|| parse_error(format!("text stamp {id} not found on page {page}")))?;
+        let mut dict = self
+            .resolve_stamp_dictionary(&stamps[index])
+            .ok_or_else(|| parse_error("malformed text stamp metadata"))?
+            .clone();
+        let stream_id = dict
+            .get(b"Stream")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+            .ok_or_else(|| parse_error("text stamp has no content stream reference"))?;
+        let font_name = lopdf::decode_text_string(dict.get(b"Font").map_err(lopdf_error)?)
+            .map_err(|_| parse_error("text stamp has invalid font resource name"))?;
+        let hex = dict
+            .get(b"Encoded")
+            .map_err(lopdf_error)?
+            .as_str()
+            .map_err(lopdf_error)?
+            .to_vec();
+        let hex = String::from_utf8(hex)
+            .map_err(|_| parse_error("text stamp has invalid encoded glyphs"))?;
+        let size_pt = dict
+            .get(b"Size")
+            .map_err(lopdf_error)?
+            .as_float_f64()
+            .map_err(lopdf_error)? as f32;
+        let color = dict
+            .get(b"Color")
+            .ok()
+            .and_then(parse_color_object)
+            .unwrap_or((0.0, 0.0, 0.0));
+        let media_box = self.resolve_media_box(page_id)?;
+        let rotation = self.page_rotation(page_id)?;
+        let matrix = text_matrix(new_pos_norm, media_box, rotation);
+        let content = build_text_content(&font_name, size_pt, color, matrix, &hex);
+        let stream_object = self
+            .doc
+            .objects
+            .get_mut(&stream_id)
+            .ok_or_else(|| parse_error("text stamp content stream is missing"))?;
+        match stream_object {
+            Object::Stream(stream) => stream.set_content(content.into_bytes()),
+            _ => return Err(parse_error("text stamp content stream is not a stream")),
+        }
+        dict.set("X", Object::Real(f64::from(matrix.4)));
+        dict.set("Y", Object::Real(f64::from(matrix.5)));
+        dict.set("Rotate", Object::Integer(i64::from(rotation)));
+        stamps[index] = Object::Dictionary(dict);
+        self.set_page_stamp_array(page_id, stamps)
+    }
+
+    /// Deletes a text stamp: removes its content stream reference from the
+    /// page and its metadata entry. Font objects are left unused.
+    pub fn delete_text_stamp(&mut self, page: usize, id: u32) -> Result<()> {
+        let page_id = self.page_id(page)?;
+        let mut stamps = self.page_stamp_array(page_id)?;
+        let index = stamps
+            .iter()
+            .position(|object| {
+                self.resolve_stamp_dictionary(object)
+                    .and_then(Self::stamp_id)
+                    == Some(id)
+            })
+            .ok_or_else(|| parse_error(format!("text stamp {id} not found on page {page}")))?;
+        let stream_id = self
+            .resolve_stamp_dictionary(&stamps[index])
+            .and_then(|dict| dict.get(b"Stream").ok())
+            .and_then(|object| object.as_reference().ok());
+        stamps.remove(index);
+        self.set_page_stamp_array(page_id, stamps)?;
+        if let Some(stream_id) = stream_id {
+            self.remove_page_content_stream(page_id, stream_id)?;
+        }
+        Ok(())
     }
 
     fn build_text_font_descriptor(
@@ -1105,24 +1465,46 @@ impl PdfEditSession {
             .map_err(lopdf_error)?;
         let font_name = self.attach_font_resource(page_id, type0_id)?;
 
+        let units_per_em = face.units_per_em().max(1);
+        let scale_1000 = 1000.0 / f64::from(units_per_em);
+        let mut advance_1000 = 0i64;
+        for old_gid in &glyph_old_gids {
+            let advance = face
+                .glyph_hor_advance(GlyphId(*old_gid))
+                .map(f64::from)
+                .unwrap_or(f64::from(units_per_em));
+            advance_1000 += (advance * scale_1000).round() as i64;
+        }
+        let width_pt = advance_1000 as f32 * size_pt / 1000.0;
+        let height_units = ((f64::from(face.ascender()) - f64::from(face.descender())) * scale_1000)
+            .max(1.0) as f32;
+        let height_pt = (height_units * size_pt / 1000.0).max(size_pt * 0.8);
+
         let media_box = self.resolve_media_box(page_id)?;
         let rotation = self.page_rotation(page_id)?;
-        let (a, b, c, d, e, f) = text_matrix(pos_norm, media_box, rotation);
+        let matrix = text_matrix(pos_norm, media_box, rotation);
         let hex = build_glyph_hex(&new_glyphs);
-        let content = format!(
-            "q\n{r} {g} {b_col} rg\nBT\n/{font_name} {size} Tf\n{a} {b} {c} {d} {e} {f} Tm\n<{hex}> Tj\nET\nQ\n",
-            r = format_pdf_number(red),
-            g = format_pdf_number(green),
-            b_col = format_pdf_number(blue),
-            size = format_pdf_number(size_pt),
-            a = format_pdf_number(a),
-            b = format_pdf_number(b),
-            c = format_pdf_number(c),
-            d = format_pdf_number(d),
-            e = format_pdf_number(e),
-            f = format_pdf_number(f),
-        );
-        self.append_page_content(page_id, content.into_bytes())
+        let content = build_text_content(&font_name, size_pt, (red, green, blue), matrix, &hex);
+        let stream_id = self.append_page_content(page_id, content.into_bytes())?;
+
+        let stamp_id = self.next_text_stamp_id()?;
+        let mut stamp = Dictionary::new();
+        stamp.set("Id", Object::Integer(i64::from(stamp_id)));
+        stamp.set("Text", pdf_utf16_string(text));
+        stamp.set("X", Object::Real(f64::from(matrix.4)));
+        stamp.set("Y", Object::Real(f64::from(matrix.5)));
+        stamp.set("Size", Object::Real(f64::from(size_pt)));
+        stamp.set("Color", color_array((red, green, blue)));
+        stamp.set("Font", Object::string_literal(font_name.into_bytes()));
+        stamp.set("Encoded", Object::string_literal(hex.into_bytes()));
+        stamp.set("Width", Object::Real(f64::from(width_pt)));
+        stamp.set("Height", Object::Real(f64::from(height_pt)));
+        stamp.set("Rotate", Object::Integer(i64::from(rotation)));
+        stamp.set("Stream", Object::Reference(stream_id));
+        let mut stamps = self.page_stamp_array(page_id)?;
+        stamps.push(Object::Dictionary(stamp));
+        self.set_page_stamp_array(page_id, stamps)?;
+        Ok(())
     }
 
     /// Writes the edited document atomically via a temporary sibling file.
@@ -1269,6 +1651,25 @@ mod tests {
             text_matrix((0.25, 0.5), media_box, 270),
             (0.0, -1.0, 1.0, 0.0, 100.0, 300.0)
         );
+    }
+
+    #[test]
+    fn unmaps_points_for_all_rotations() {
+        let media_box = (0.0, 0.0, 200.0, 400.0);
+        for rotation in [0, 90, 180, 270] {
+            for point in [(0.1, 0.2), (0.5, 0.5), (0.9, 0.8)] {
+                let pdf = map_normalized_point(point, media_box, rotation);
+                let back = unmap_normalized_point(pdf, media_box, rotation);
+                assert!(
+                    (back.0 - point.0).abs() < 1e-4,
+                    "rot {rotation} {point:?} {back:?}"
+                );
+                assert!(
+                    (back.1 - point.1).abs() < 1e-4,
+                    "rot {rotation} {point:?} {back:?}"
+                );
+            }
+        }
     }
 
     #[test]

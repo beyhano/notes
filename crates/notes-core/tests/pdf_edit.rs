@@ -163,6 +163,54 @@ fn stream_text(doc: &LopdfDocument, id: lopdf::ObjectId) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn content_stream_ids(doc: &LopdfDocument, page: u32) -> Vec<lopdf::ObjectId> {
+    let page_id = *doc.get_pages().get(&page).unwrap();
+    let page_dict = doc.get_dictionary(page_id).unwrap();
+    let Ok(contents) = page_dict.get(b"Contents") else {
+        return Vec::new();
+    };
+    match contents {
+        Object::Reference(id) => match doc.objects.get(id) {
+            Some(Object::Array(array)) => array
+                .iter()
+                .filter_map(|object| object.as_reference().ok())
+                .collect(),
+            _ => vec![*id],
+        },
+        Object::Array(array) => array
+            .iter()
+            .filter_map(|object| object.as_reference().ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn stamp_stream_ids(doc: &LopdfDocument, page: u32) -> Vec<lopdf::ObjectId> {
+    let page_id = *doc.get_pages().get(&page).unwrap();
+    let page_dict = doc.get_dictionary(page_id).unwrap();
+    let Ok(stamps) = page_dict.get(b"NotesTextStamps") else {
+        return Vec::new();
+    };
+    let array = match stamps {
+        Object::Reference(id) => doc.objects.get(id).and_then(|o| o.as_array().ok()),
+        other => other.as_array().ok(),
+    };
+    let Some(array) = array else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .filter_map(|entry| {
+            let dict = match entry {
+                Object::Dictionary(dict) => dict,
+                Object::Reference(id) => doc.objects.get(id).and_then(|o| o.as_dict().ok())?,
+                _ => return None,
+            };
+            dict.get(b"Stream").ok()?.as_reference().ok()
+        })
+        .collect()
+}
+
 fn pdf_text(path: &Path) -> Option<String> {
     match std::process::Command::new("pdftotext")
         .arg(path)
@@ -783,5 +831,282 @@ fn add_text_on_rotated_page_uses_counter_rotated_matrix() {
     assert!(
         content.contains("0 1 -1 0 100 100 Tm"),
         "rotated page should counter-rotate the text matrix: {content:?}"
+    );
+}
+
+#[test]
+fn text_stamps_list_move_and_delete_round_trip() {
+    let dir = TempDir::new("text-stamps");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 300.0, 500.0)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_text(1, (0.1, 0.2), "Birinci", 14.0, (1.0, 0.0, 0.0))
+        .unwrap();
+    session
+        .add_text(1, (0.4, 0.6), "İkinci Şğ", 14.0, (0.0, 0.0, 1.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 2);
+    assert_eq!(stamps[0].id, 1);
+    assert_eq!(stamps[1].id, 2);
+    assert_eq!(stamps[0].text, "Birinci");
+    assert_eq!(stamps[1].text, "İkinci Şğ");
+    assert!((stamps[0].pos_norm.0 - 0.1).abs() < 1e-3);
+    assert!((stamps[0].pos_norm.1 - 0.2).abs() < 1e-3);
+    assert!((stamps[1].pos_norm.0 - 0.4).abs() < 1e-3);
+    assert!((stamps[1].pos_norm.1 - 0.6).abs() < 1e-3);
+    assert_eq!(stamps[0].size_pt, 14.0);
+    assert_eq!(stamps[0].color, (1.0, 0.0, 0.0));
+    assert_eq!(stamps[1].color, (0.0, 0.0, 1.0));
+    for stamp in &stamps {
+        assert!(stamp.rect_norm.0 < stamp.rect_norm.2);
+        assert!(stamp.rect_norm.1 < stamp.rect_norm.3);
+        assert!(stamp.rect_norm.0 <= stamp.pos_norm.0 + 1e-3);
+        assert!(stamp.rect_norm.2 >= stamp.pos_norm.0 - 1e-3);
+        assert!(stamp.rect_norm.1 <= stamp.pos_norm.1 + 1e-3);
+        assert!(stamp.rect_norm.3 >= stamp.pos_norm.1 - 1e-3);
+    }
+    let first_id = stamps[0].id;
+    let second_id = stamps[1].id;
+
+    if let Some(text) = pdf_text(&path) {
+        assert!(text.contains("Birinci"), "got: {text:?}");
+        assert!(text.contains("İkinci Şğ"), "got: {text:?}");
+    }
+    let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&path, 1, 72)
+        .expect("two-stamp PDF should render");
+    assert_eq!(&fs::read(rendered).unwrap()[..4], b"\x89PNG");
+
+    let stream_ids_before = {
+        let doc = LopdfDocument::load(&path).unwrap();
+        stamp_stream_ids(&doc, 1)
+    };
+    assert_eq!(stream_ids_before.len(), 2);
+    let second_stream_id = stream_ids_before[1];
+
+    session.move_text_stamp(1, first_id, (0.25, 0.3)).unwrap();
+    session.save().unwrap();
+
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 2);
+    let moved = stamps.iter().find(|s| s.id == first_id).unwrap();
+    assert!((moved.pos_norm.0 - 0.25).abs() < 1e-3);
+    assert!((moved.pos_norm.1 - 0.3).abs() < 1e-3);
+    let unchanged = stamps.iter().find(|s| s.id == second_id).unwrap();
+    assert!((unchanged.pos_norm.0 - 0.4).abs() < 1e-3);
+    assert!((unchanged.pos_norm.1 - 0.6).abs() < 1e-3);
+    let content = {
+        let doc = LopdfDocument::load(&path).unwrap();
+        page_content(&doc, 1)
+    };
+    assert!(
+        content.contains("1 0 0 1 75 350 Tm"),
+        "new matrix missing: {content:?}"
+    );
+    assert!(
+        !content.contains("1 0 0 1 30 400 Tm"),
+        "old matrix should be rewritten"
+    );
+    if let Some(text) = pdf_text(&path) {
+        assert!(text.contains("Birinci"), "got: {text:?}");
+        assert!(text.contains("İkinci Şğ"), "got: {text:?}");
+    }
+
+    session.delete_text_stamp(1, second_id).unwrap();
+    session.save().unwrap();
+
+    let doc = LopdfDocument::load(&path).unwrap();
+    let ids_after_delete = content_stream_ids(&doc, 1);
+    assert!(!ids_after_delete.contains(&second_stream_id));
+    assert!(ids_after_delete.contains(&stream_ids_before[0]));
+    assert_eq!(stamp_stream_ids(&doc, 1).len(), 1);
+    drop(doc);
+
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 1);
+    assert_eq!(stamps[0].id, first_id);
+    assert_eq!(stamps[0].text, "Birinci");
+    if let Some(text) = pdf_text(&path) {
+        assert!(text.contains("Birinci"), "got: {text:?}");
+        assert!(
+            !text.contains("İkinci Şğ"),
+            "deleted text should be gone: {text:?}"
+        );
+    }
+
+    session.delete_text_stamp(1, first_id).unwrap();
+    session.save().unwrap();
+    let session = PdfEditSession::open(&path).unwrap();
+    assert!(session.list_text_stamps(1).unwrap().is_empty());
+    assert_eq!(session.page_count(), 1);
+    let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&path, 1, 72)
+        .expect("page should remain renderable after deleting all stamps");
+    assert_eq!(&fs::read(rendered).unwrap()[..4], b"\x89PNG");
+}
+
+#[test]
+fn text_stamps_round_trip_on_rotated_page_and_rotation_change() {
+    let dir = TempDir::new("text-stamps-rotated");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[rotated_page("P1", 200.0, 400.0, 90)], false);
+    let mut session = PdfEditSession::open(&path).unwrap();
+    session
+        .add_text(1, (0.25, 0.5), "Döndür", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 1);
+    let id = stamps[0].id;
+    assert!((stamps[0].pos_norm.0 - 0.25).abs() < 1e-3);
+    assert!((stamps[0].pos_norm.1 - 0.5).abs() < 1e-3);
+    assert!(stamps[0].rect_norm.0 < stamps[0].rect_norm.2);
+    assert!(stamps[0].rect_norm.1 < stamps[0].rect_norm.3);
+
+    session.move_text_stamp(1, id, (0.4, 0.3)).unwrap();
+    session.save().unwrap();
+    let mut session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 1);
+    assert!((stamps[0].pos_norm.0 - 0.4).abs() < 1e-3);
+    assert!((stamps[0].pos_norm.1 - 0.3).abs() < 1e-3);
+    let content = {
+        let doc = LopdfDocument::load(&path).unwrap();
+        page_content(&doc, 1)
+    };
+    assert!(
+        content.contains("0 1 -1 0 60 160 Tm"),
+        "rotated move matrix missing: {content:?}"
+    );
+    let rendered = notes_core::PdfRenderer::new(dir.file("cache"))
+        .render_page(&path, 1, 72)
+        .expect("rotated stamped PDF should render");
+    assert_eq!(&fs::read(rendered).unwrap()[..4], b"\x89PNG");
+
+    session.delete_text_stamp(1, id).unwrap();
+    session.save().unwrap();
+    let session = PdfEditSession::open(&path).unwrap();
+    assert!(session.list_text_stamps(1).unwrap().is_empty());
+
+    // A stamp created on an unrotated page follows the page when it is later rotated.
+    let path2 = dir.file("rotate-after.pdf");
+    build_pdf(&path2, &[page("P2", 200.0, 400.0)], false);
+    let mut session = PdfEditSession::open(&path2).unwrap();
+    session
+        .add_text(1, (0.1, 0.2), "Dön", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.rotate_page(1, 90).unwrap();
+    session.save().unwrap();
+    let mut session = PdfEditSession::open(&path2).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 1);
+    // Original PDF anchor (20, 320) under a now-90° rotated page displays at (0.8, 0.1).
+    assert!((stamps[0].pos_norm.0 - 0.8).abs() < 1e-3);
+    assert!((stamps[0].pos_norm.1 - 0.1).abs() < 1e-3);
+    let id = stamps[0].id;
+    session.move_text_stamp(1, id, (0.2, 0.3)).unwrap();
+    session.save().unwrap();
+    let session = PdfEditSession::open(&path2).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert!((stamps[0].pos_norm.0 - 0.2).abs() < 1e-3);
+    assert!((stamps[0].pos_norm.1 - 0.3).abs() < 1e-3);
+}
+
+#[test]
+fn text_stamp_metadata_missing_malformed_and_unknown_ids() {
+    let dir = TempDir::new("text-stamps-meta");
+    let path = dir.file("doc.pdf");
+    build_pdf(&path, &[page("P1", 200.0, 400.0)], false);
+
+    // No metadata yet.
+    let session = PdfEditSession::open(&path).unwrap();
+    assert!(session.list_text_stamps(1).unwrap().is_empty());
+    assert!(matches!(
+        session.list_text_stamps(0),
+        Err(CoreError::InvalidPage(0))
+    ));
+    assert!(matches!(
+        session.list_text_stamps(2),
+        Err(CoreError::InvalidPage(2))
+    ));
+    drop(session);
+
+    // Inject malformed entries alongside a valid id and verify graceful filtering.
+    {
+        let mut doc = LopdfDocument::load(&path).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let mut good = Dictionary::new();
+        good.set("Id", Object::Integer(7));
+        good.set("Text", Object::string_literal("kept"));
+        good.set("X", Object::Real(20.0));
+        good.set("Y", Object::Real(300.0));
+        good.set("Size", Object::Real(12.0));
+        good.set("Width", Object::Real(30.0));
+        good.set("Height", Object::Real(14.0));
+        good.set(
+            "Color",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ]),
+        );
+        good.set("Rotate", Object::Integer(0));
+        let mut bad = Dictionary::new();
+        bad.set("Id", Object::string_literal("not-a-number"));
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "NotesTextStamps",
+            Object::Array(vec![
+                Object::Integer(5),
+                Object::Dictionary(bad),
+                Object::Dictionary(good),
+                Object::Dictionary(Dictionary::new()),
+            ]),
+        );
+        doc.save(&path).unwrap();
+    }
+    let session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert_eq!(stamps.len(), 1);
+    assert_eq!(stamps[0].id, 7);
+    assert_eq!(stamps[0].text, "kept");
+    drop(session);
+
+    let mut session = PdfEditSession::open(&path).unwrap();
+    assert!(matches!(
+        session.move_text_stamp(1, 999, (0.5, 0.5)),
+        Err(CoreError::Parse(_))
+    ));
+    assert!(matches!(
+        session.delete_text_stamp(1, 999),
+        Err(CoreError::Parse(_))
+    ));
+    assert!(matches!(
+        session.move_text_stamp(0, 7, (0.5, 0.5)),
+        Err(CoreError::InvalidPage(0))
+    ));
+    assert!(matches!(
+        session.delete_text_stamp(2, 7),
+        Err(CoreError::InvalidPage(2))
+    ));
+    session
+        .add_text(1, (0.5, 0.5), "New", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    session.save().unwrap();
+    let session = PdfEditSession::open(&path).unwrap();
+    let stamps = session.list_text_stamps(1).unwrap();
+    assert!(
+        stamps
+            .iter()
+            .any(|stamp| stamp.text == "New" && stamp.id == 8)
     );
 }
