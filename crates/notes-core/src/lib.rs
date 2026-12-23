@@ -12,6 +12,7 @@ pub mod markdown;
 pub mod office;
 pub mod pdf;
 pub mod pdf_edit;
+pub mod sync;
 pub mod workspace;
 
 pub use csv::{MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_csv};
@@ -34,6 +35,10 @@ pub use pdf::{
 pub use pdf_edit::{
     PdfEditSession, PdfTextStamp, RectKind, map_normalized_point, normalize_rotation, text_matrix,
     validate_page,
+};
+pub use sync::{
+    GitSync, MAX_GIT_ERROR_CHARS, SyncOutcome, SyncStatus, has_embedded_credentials,
+    parse_ahead_behind, parse_branch, sanitize_remote, truncate_stderr,
 };
 pub use workspace::{
     DirEntry, LocalFsBackend, MAX_BINARY_FILE_BYTES, MAX_TEXT_FILE_BYTES, READ_HARD_LIMIT_BYTES,

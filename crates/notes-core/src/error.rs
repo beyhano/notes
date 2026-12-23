@@ -23,6 +23,10 @@ pub enum CoreError {
     /// A required external PDF tool (for example a fallback renderer or
     /// `pdfunite`) is not available.
     PdfToolMissing(String),
+    /// A required external tool (such as `git`) is missing.
+    GitToolMissing(String),
+    /// An optional workspace sync operation failed.
+    Sync(String),
     /// A page number is outside the document's valid page range.
     InvalidPage(usize),
     /// A document could not be parsed.
@@ -42,6 +46,8 @@ impl fmt::Display for CoreError {
             Self::InvalidPath(path) => write!(f, "invalid path: {path}"),
             Self::AlreadyExists(path) => write!(f, "path already exists: {path}"),
             Self::PdfToolMissing(tool) => write!(f, "required PDF tool is missing: {tool}"),
+            Self::GitToolMissing(tool) => write!(f, "required tool is missing: {tool}"),
+            Self::Sync(message) => write!(f, "sync error: {message}"),
             Self::InvalidPage(page) => write!(f, "page number out of range: {page}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
         }

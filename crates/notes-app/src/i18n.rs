@@ -290,6 +290,27 @@ pub enum TextKey {
     ExportXlsxUnsupported,
     ExportCsvFailed,
     ExportCsvUnsupported,
+    CommandSyncConfigure,
+    CommandSyncNow,
+    CommandSyncStatus,
+    SyncConfigureTitle,
+    SyncConfigureMessage,
+    SyncRemoteEmpty,
+    SyncRemoteHasCredentials,
+    SyncConfiguring,
+    SyncRemoteConfigured,
+    SyncConfigureFailed,
+    SyncNotConfigured,
+    SyncComplete,
+    SyncNothingToSync,
+    SyncFailed,
+    SyncStatusNotRepo,
+    SyncStatusNotConfigured,
+    SyncStatusFailed,
+    SyncStatusSummary,
+    SyncRepoLabel,
+    SyncDirtyYes,
+    SyncDirtyNo,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1548,6 +1569,135 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "Bu dosya CSV olarak dışa aktarılamaz",
             Language::German => "Diese Datei kann nicht als CSV exportiert werden",
         },
+        TextKey::CommandSyncConfigure => match lang {
+            Language::English => "Sync: Configure Remote…",
+            Language::Turkish => "Eşitleme: Uzak Depoyu Yapılandır…",
+            Language::German => "Synchronisierung: Remote konfigurieren…",
+        },
+        TextKey::CommandSyncNow => match lang {
+            Language::English => "Sync: Sync Now",
+            Language::Turkish => "Eşitleme: Şimdi Eşitle",
+            Language::German => "Synchronisierung: Jetzt synchronisieren",
+        },
+        TextKey::CommandSyncStatus => match lang {
+            Language::English => "Sync: Show Status",
+            Language::Turkish => "Eşitleme: Durumu Göster",
+            Language::German => "Synchronisierung: Status anzeigen",
+        },
+        TextKey::SyncConfigureTitle => match lang {
+            Language::English => "Configure Sync Remote",
+            Language::Turkish => "Eşitleme Uzak Deposunu Yapılandır",
+            Language::German => "Sync-Remote konfigurieren",
+        },
+        TextKey::SyncConfigureMessage => match lang {
+            Language::English => {
+                "Enter the Git remote URL or path (https://…, git@…, or a local path). Authentication, if the remote requires it, uses the system Git credential helper or SSH agent; Notes never stores credentials."
+            }
+            Language::Turkish => {
+                "Git uzak depo URL'sini veya yolunu girin (https://…, git@… veya yerel bir yol). Uzak depo gerektiriyorsa kimlik doğrulama sistem Git kimlik bilgisi yardımcısı veya SSH aracısıyla yapılır; Notes kimlik bilgilerini asla saklamaz."
+            }
+            Language::German => {
+                "Git-Remote-URL oder Pfad eingeben (https://…, git@… oder ein lokaler Pfad). Falls das Remote Authentifizierung verlangt, nutzt Notes den Git-Credential-Helper oder SSH-Agent des Systems; Zugangsdaten werden nie gespeichert."
+            }
+        },
+        TextKey::SyncRemoteEmpty => match lang {
+            Language::English => "Remote URL cannot be empty",
+            Language::Turkish => "Uzak depo URL'si boş olamaz",
+            Language::German => "Remote-URL darf nicht leer sein",
+        },
+        TextKey::SyncRemoteHasCredentials => match lang {
+            Language::English => {
+                "Remote URL must not contain credentials; use the system Git credential helper or SSH agent"
+            }
+            Language::Turkish => {
+                "Uzak depo URL'si kimlik bilgisi içeremez; sistem Git kimlik bilgisi yardımcısını veya SSH aracısını kullanın"
+            }
+            Language::German => {
+                "Die Remote-URL darf keine Zugangsdaten enthalten; verwenden Sie den Git-Credential-Helper oder SSH-Agent des Systems"
+            }
+        },
+        TextKey::SyncConfiguring => match lang {
+            Language::English => "Configuring sync…",
+            Language::Turkish => "Eşitleme yapılandırılıyor…",
+            Language::German => "Synchronisierung wird konfiguriert…",
+        },
+        TextKey::SyncRemoteConfigured => match lang {
+            Language::English => "Sync remote configured",
+            Language::Turkish => "Eşitleme uzak deposu yapılandırıldı",
+            Language::German => "Sync-Remote konfiguriert",
+        },
+        TextKey::SyncConfigureFailed => match lang {
+            Language::English => "Could not configure sync: {0}",
+            Language::Turkish => "Eşitleme yapılandırılamadı: {0}",
+            Language::German => "Synchronisierung konnte nicht konfiguriert werden: {0}",
+        },
+        TextKey::SyncNotConfigured => match lang {
+            Language::English => "Configure a sync remote first",
+            Language::Turkish => "Önce bir eşitleme uzak deposu yapılandırın",
+            Language::German => "Konfigurieren Sie zuerst ein Sync-Remote",
+        },
+        TextKey::SyncComplete => match lang {
+            Language::English => "Sync complete",
+            Language::Turkish => "Eşitleme tamamlandı",
+            Language::German => "Synchronisierung abgeschlossen",
+        },
+        TextKey::SyncNothingToSync => match lang {
+            Language::English => "Nothing to sync",
+            Language::Turkish => "Eşitlenecek bir şey yok",
+            Language::German => "Nichts zu synchronisieren",
+        },
+        TextKey::SyncFailed => match lang {
+            Language::English => {
+                "Sync failed: {0} (authentication is optional via your system Git credential helper or SSH agent; resolve conflicts in git)"
+            }
+            Language::Turkish => {
+                "Eşitleme başarısız: {0} (kimlik doğrulama isteğe bağlıdır; sistem Git kimlik bilgisi yardımcısını veya SSH aracısını kullanın; çakışmaları git içinde çözün)"
+            }
+            Language::German => {
+                "Synchronisierung fehlgeschlagen: {0} (Authentifizierung ist optional über den Git-Credential-Helper oder SSH-Agent des Systems; Konflikte in Git lösen)"
+            }
+        },
+        TextKey::SyncStatusNotRepo => match lang {
+            Language::English => "Not a git repository",
+            Language::Turkish => "Bir git deposu değil",
+            Language::German => "Kein Git-Repository",
+        },
+        TextKey::SyncStatusNotConfigured => match lang {
+            Language::English => "Sync not configured",
+            Language::Turkish => "Eşitleme yapılandırılmadı",
+            Language::German => "Synchronisierung nicht konfiguriert",
+        },
+        TextKey::SyncStatusFailed => match lang {
+            Language::English => "Could not read sync status: {0}",
+            Language::Turkish => "Eşitleme durumu okunamadı: {0}",
+            Language::German => "Sync-Status konnte nicht gelesen werden: {0}",
+        },
+        TextKey::SyncStatusSummary => match lang {
+            Language::English => {
+                "{0} · Branch: {1} · Remote: {2} · Dirty: {3} · Ahead: {4} · Behind: {5}"
+            }
+            Language::Turkish => {
+                "{0} · Dal: {1} · Uzak: {2} · Değişiklik: {3} · İleri: {4} · Geri: {5}"
+            }
+            Language::German => {
+                "{0} · Branch: {1} · Remote: {2} · Geändert: {3} · Voraus: {4} · Zurück: {5}"
+            }
+        },
+        TextKey::SyncRepoLabel => match lang {
+            Language::English => "Git repository",
+            Language::Turkish => "Git deposu",
+            Language::German => "Git-Repository",
+        },
+        TextKey::SyncDirtyYes => match lang {
+            Language::English => "yes",
+            Language::Turkish => "evet",
+            Language::German => "ja",
+        },
+        TextKey::SyncDirtyNo => match lang {
+            Language::English => "no",
+            Language::Turkish => "hayır",
+            Language::German => "nein",
+        },
     }
 }
 
@@ -1834,6 +1984,27 @@ mod tests {
         TextKey::ExportXlsxUnsupported,
         TextKey::ExportCsvFailed,
         TextKey::ExportCsvUnsupported,
+        TextKey::CommandSyncConfigure,
+        TextKey::CommandSyncNow,
+        TextKey::CommandSyncStatus,
+        TextKey::SyncConfigureTitle,
+        TextKey::SyncConfigureMessage,
+        TextKey::SyncRemoteEmpty,
+        TextKey::SyncRemoteHasCredentials,
+        TextKey::SyncConfiguring,
+        TextKey::SyncRemoteConfigured,
+        TextKey::SyncConfigureFailed,
+        TextKey::SyncNotConfigured,
+        TextKey::SyncComplete,
+        TextKey::SyncNothingToSync,
+        TextKey::SyncFailed,
+        TextKey::SyncStatusNotRepo,
+        TextKey::SyncStatusNotConfigured,
+        TextKey::SyncStatusFailed,
+        TextKey::SyncStatusSummary,
+        TextKey::SyncRepoLabel,
+        TextKey::SyncDirtyYes,
+        TextKey::SyncDirtyNo,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {
@@ -1912,6 +2083,18 @@ mod tests {
         assert_eq!(
             tr(Language::German, TextKey::RevealInFileManager),
             "Im Dateimanager anzeigen"
+        );
+        assert_eq!(
+            tr(Language::English, TextKey::CommandSyncNow),
+            "Sync: Sync Now"
+        );
+        assert_eq!(
+            tr(Language::Turkish, TextKey::SyncComplete),
+            "Eşitleme tamamlandı"
+        );
+        assert_eq!(
+            tr(Language::German, TextKey::SyncStatusNotRepo),
+            "Kein Git-Repository"
         );
     }
 

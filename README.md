@@ -6,6 +6,7 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 
 - Folder workspace with a lazy file tree; create, rename, duplicate, reveal, and delete files/folders from the right-click context menu (or Ctrl/Cmd+N for a new file). Only readable/supported files are listed — binary, archive, image, media, and executable files are hidden, while PDFs remain visible for preview.
 - Filesystem watching via `notify` with a ~300 ms debounce: external changes refresh the tree and command-palette file list, reload unmodified open files from disk, preserve unsaved edits with a conflict warning, warn when an open file is removed, and invalidate/reload preview caches (HTML/Office/CSV) and the active PDF view (preserving the current page). `.git` and `target` are ignored; watcher startup failure is non-fatal.
+- Optional, opt-in Git workspace sync through the system `git` CLI (no credentials stored, never mandatory, no background syncing): configure a remote from the command palette, run Sync Now to commit all local changes, rebase-pull, and push; conflicts abort the rebase and keep local changes, and the app stays fully local without sync.
 - Draggable dividers to resize the sidebar and the Markdown editor/preview split; pane sizes are persisted in the config file.
 - Markdown formatting toolbar and editor shortcuts for bold, italic, strikethrough, inline code, headings, lists, tasks, quotes, code blocks, and links; changes show immediately in the live preview.
 - File-tree multi-select (Ctrl/Cmd+click, Shift+click) and right-click context menus with Open, Export as PDF… / Export as DOCX… / Export as PPTX… / Export as XLSX… / Export as CSV… (single exportable files), New File/Folder, Rename, Duplicate, Copy Path/Name/Paths, Refresh, Reveal in File Manager, and Delete.
@@ -35,6 +36,7 @@ Notes is a local, file-based desktop note-taking application built with Rust and
 - Rust toolchain with Cargo (project uses the Rust 2024 edition; a recent stable toolchain is recommended).
 - Linux desktop build dependencies required by GPUI (the `gpui_platform` dependency enables Wayland and X11).
 - `poppler-utils` is optional for normal PDF viewing, page counting, and merging (all work in-process via `hayro` and `lopdf`); it provides the fallback `pdfinfo`/`pdftoppm` path and the `pdfunite` fallback for PDFs `lopdf` cannot import.
+- `git` is optional and only used when you explicitly configure or run Git sync. Local browsing, editing, previews, search, and exports work without Git or any authentication.
 
 ## Build and Run
 
@@ -71,16 +73,27 @@ Tree file operations (new file/folder, rename, duplicate, delete, copy path, rev
 
 ## Configuration
 
-Preferences (theme, language, last-opened folder, sidebar width, and preview split ratio) are stored as JSON in:
+Preferences (theme, language, last-opened folder, optional sync remote and branch, sidebar width, and preview split ratio) are stored as JSON in:
 
 - Linux/Unix-like systems: `$XDG_CONFIG_HOME/notes/config.json`, falling back to `$HOME/.config/notes/config.json`
 - Windows: `%APPDATA%/notes/config.json`
+
+The optional sync fields are `"sync_remote"` (remote URL or local path) and `"sync_branch"` (optional; omitted or `null` means use the repository's current branch). Missing or malformed sync fields fall back to `None`. The app stores only these two settings and never passwords, tokens, or other credentials.
+
+## Optional Git Sync
+
+Git sync is opt-in and never required: without a configured remote the app is fully local and makes no network calls. Sync uses the system `git` executable (`git -C <workspace>` with `GIT_TERMINAL_PROMPT=0`), never invokes a shell, never stores credentials, and never prompts for authentication inside the app. If a remote requires authentication, it is delegated to your existing system Git setup (credential helper, SSH agent, or environment) when you run a sync; no auth setup is needed for local use.
+
+- **Configure the remote**: open the command palette and choose **Sync: Configure Remote…**, then enter a remote URL or path — for example `https://host/org/repo.git`, `git@host:org/repo.git`, or a local path such as `/path/to/repo.git`. Submitting saves `sync_remote` and initializes the workspace as a Git repository if needed and sets `origin`; it does not contact the network or create commits. An optional `sync_branch` can be set in `config.json`; when unset, the repository's current branch is used (a new repository defaults to `main`). Remote URLs that embed credentials (for example `https://user:token@host/repo.git`) are rejected with a sanitized error instead of being saved or written to `.git/config`; configure authentication through your system Git credential helper or SSH agent. Error and status messages also strip URL userinfo.
+- **Sync Now** (command palette **Sync: Sync Now**) requires an open workspace and a configured remote; otherwise it reports `Configure a sync remote first`. It stages all local changes (`git add -A`), commits them with a generated message (`Notes sync: <timestamp>`) only when there are staged changes, pulls the remote branch with `git pull --rebase` when it exists (so local commits are replayed on top of remote changes), and pushes with `git push -u origin <branch>`. It never force-pushes and never runs destructive commands. If the rebase hits a conflict, the rebase is aborted so the workspace is left intact with local commits/files preserved, and a bounded error is shown explaining that conflicts must be resolved with Git. Failures are reported with credentials stripped and with a reminder that authentication is optional via the system Git credential helper or SSH agent. A clean, already up-to-date workspace is a safe no-op. After a successful sync the tree/palette refresh and the file watcher reloads unmodified open files.
+- **Show Status** (command palette **Sync: Show Status**) reports whether the workspace is a Git repository (or `Not a git repository`), whether sync is configured (`Sync not configured` when no `origin` exists), and otherwise the branch, sanitized remote, dirty state, and ahead/behind counts relative to the upstream branch.
+- Missing `git` reports a clear error while the app continues working locally. Sync is explicit only: there is no automatic or background syncing, no accounts, and no in-app auth prompts.
 
 ## Project Structure
 
 ```text
 crates/
-  notes-core/   Core storage, workspace safety, Markdown/HTML parsing, PDF rasterization/editing, and PDF/DOCX/PPTX/XLSX/CSV export
+  notes-core/   Core storage, workspace safety, optional Git sync, Markdown/HTML parsing, PDF rasterization/editing, and PDF/DOCX/PPTX/XLSX/CSV export
   notes-app/    GPUI desktop application (AppShell, editor, tree, preview, PDF view, search, palette)
 docs/           Design document and implementation plan
 ```
@@ -100,7 +113,7 @@ cargo build -p notes
 
 ## Known Limitations
 
-- The MVP is fully local: no sync, accounts, authentication, or network calls.
+- The app is fully local by default: no accounts, no authentication requirement, and no network calls. Optional Git sync is opt-in via the command palette, uses only the system `git` CLI, and is never automatic; local editing, previews, search, and exports are unaffected when sync is unconfigured or `git` is missing.
 - Local images only; remote `http(s)` images are displayed as alt text and URL rather than fetched.
 - HTML preview is a safe static rendering; scripts and external styles/resources are not executed or loaded.
 - PDF rendering uses `hayro` in-process; if `hayro` cannot handle a PDF it falls back to Poppler (`pdfinfo`/`pdftoppm`), which must be installed on `PATH` for that fallback. Merging is in-process via `lopdf`; `pdfunite` from Poppler is only a fallback for encrypted/unsupported source PDFs.

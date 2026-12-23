@@ -17,11 +17,14 @@ pub enum PaletteAction {
     ExportActivePptx,
     ExportActiveXlsx,
     ExportActiveCsv,
+    ConfigureSync,
+    SyncNow,
+    SyncStatus,
     SetLanguage(Language),
 }
 
 impl PaletteAction {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::OpenFolder,
         Self::ToggleTheme,
         Self::ToggleSidebar,
@@ -31,6 +34,9 @@ impl PaletteAction {
         Self::ExportActivePptx,
         Self::ExportActiveXlsx,
         Self::ExportActiveCsv,
+        Self::ConfigureSync,
+        Self::SyncNow,
+        Self::SyncStatus,
         Self::SetLanguage(Language::English),
         Self::SetLanguage(Language::Turkish),
         Self::SetLanguage(Language::German),
@@ -47,6 +53,9 @@ impl PaletteAction {
             Self::ExportActivePptx => tr(language, TextKey::CommandExportActivePptx).to_string(),
             Self::ExportActiveXlsx => tr(language, TextKey::CommandExportActiveXlsx).to_string(),
             Self::ExportActiveCsv => tr(language, TextKey::CommandExportActiveCsv).to_string(),
+            Self::ConfigureSync => tr(language, TextKey::CommandSyncConfigure).to_string(),
+            Self::SyncNow => tr(language, TextKey::CommandSyncNow).to_string(),
+            Self::SyncStatus => tr(language, TextKey::CommandSyncStatus).to_string(),
             Self::SetLanguage(target) => tr_args(
                 language,
                 TextKey::CommandSetLanguage,
@@ -164,9 +173,9 @@ mod tests {
     #[test]
     fn empty_query_lists_commands_then_sorted_files() {
         let items = filter_palette(Language::English, "", &files());
-        assert_eq!(items.len(), 16);
+        assert_eq!(items.len(), 19);
         assert_eq!(
-            &items[..12],
+            &items[..15],
             &[
                 PaletteItem::Command(PaletteAction::ExportActiveCsv),
                 PaletteItem::Command(PaletteAction::ExportActiveDocx),
@@ -177,12 +186,15 @@ mod tests {
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::English)),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::Turkish)),
                 PaletteItem::Command(PaletteAction::OpenFolder),
+                PaletteItem::Command(PaletteAction::ConfigureSync),
+                PaletteItem::Command(PaletteAction::SyncStatus),
+                PaletteItem::Command(PaletteAction::SyncNow),
                 PaletteItem::Command(PaletteAction::TogglePreview),
                 PaletteItem::Command(PaletteAction::ToggleSidebar),
                 PaletteItem::Command(PaletteAction::ToggleTheme),
             ]
         );
-        let file_titles: Vec<String> = items[12..]
+        let file_titles: Vec<String> = items[15..]
             .iter()
             .map(|item| item.title(Language::English))
             .collect();
@@ -260,6 +272,34 @@ mod tests {
         assert_eq!(
             filter_palette(Language::English, "csv", &files()),
             vec![PaletteItem::Command(PaletteAction::ExportActiveCsv)]
+        );
+        assert_eq!(
+            filter_palette(Language::English, "sync", &files()),
+            vec![
+                PaletteItem::Command(PaletteAction::ConfigureSync),
+                PaletteItem::Command(PaletteAction::SyncStatus),
+                PaletteItem::Command(PaletteAction::SyncNow),
+            ]
+        );
+        assert_eq!(
+            filter_palette(Language::English, "configure remote", &files()),
+            vec![PaletteItem::Command(PaletteAction::ConfigureSync)]
+        );
+    }
+
+    #[test]
+    fn sync_command_labels_are_localized() {
+        assert_eq!(
+            PaletteAction::ConfigureSync.label(Language::English),
+            "Sync: Configure Remote…"
+        );
+        assert_eq!(
+            PaletteAction::SyncNow.label(Language::Turkish),
+            "Eşitleme: Şimdi Eşitle"
+        );
+        assert_eq!(
+            PaletteAction::SyncStatus.label(Language::German),
+            "Synchronisierung: Status anzeigen"
         );
     }
 

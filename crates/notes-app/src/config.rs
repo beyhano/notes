@@ -1,8 +1,10 @@
 //! Persistent application configuration stored as a tiny JSON document.
 //!
 //! The format is intentionally limited to:
-//! `{"theme":"dark","language":"en","last_folder":"/path/to/notes","sidebar_width":240,"preview_ratio":0.5}`
-//! so the app can avoid pulling in a serialization dependency.
+//! `{"theme":"dark","language":"en","last_folder":"/path/to/notes","sync_remote":"https://host/repo.git","sync_branch":"main","sidebar_width":240,"preview_ratio":0.5}`
+//! so the app can avoid pulling in a serialization dependency. `sync_remote`
+//! and `sync_branch` are optional Git sync settings (never credentials);
+//! the app stays fully local when they are absent.
 
 use std::env;
 use std::fs;
@@ -45,6 +47,10 @@ pub struct Config {
     pub theme: ThemeKind,
     pub language: Language,
     pub last_folder: Option<PathBuf>,
+    /// Optional Git remote URL or local path for explicit workspace sync.
+    pub sync_remote: Option<String>,
+    /// Optional branch to sync; `None` uses the repository's current branch.
+    pub sync_branch: Option<String>,
     pub sidebar_width: f32,
     pub preview_ratio: f32,
 }
@@ -55,6 +61,8 @@ impl Default for Config {
             theme: ThemeKind::Dark,
             language: Language::English,
             last_folder: None,
+            sync_remote: None,
+            sync_branch: None,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             preview_ratio: DEFAULT_PREVIEW_RATIO,
         }
@@ -137,6 +145,20 @@ impl Config {
             output.push_str(&escape_json_string(folder.as_ref()));
             output.push('"');
         }
+        if let Some(remote) = &self.sync_remote
+            && !remote.trim().is_empty()
+        {
+            output.push_str(",\"sync_remote\":\"");
+            output.push_str(&escape_json_string(remote));
+            output.push('"');
+        }
+        if let Some(branch) = &self.sync_branch
+            && !branch.trim().is_empty()
+        {
+            output.push_str(",\"sync_branch\":\"");
+            output.push_str(&escape_json_string(branch));
+            output.push('"');
+        }
         output.push_str(&format!(
             ",\"sidebar_width\":{},\"preview_ratio\":{}",
             clamp_sidebar_width(self.sidebar_width),
@@ -188,6 +210,26 @@ impl Config {
                         config.last_folder = None;
                     } else {
                         return None;
+                    }
+                }
+                "sync_remote" => {
+                    if reader.peek() == Some(b'"') {
+                        let value = reader.parse_string()?;
+                        config.sync_remote =
+                            (!value.trim().is_empty()).then_some(value.trim().to_string());
+                    } else {
+                        reader.skip_value(0)?;
+                        config.sync_remote = None;
+                    }
+                }
+                "sync_branch" => {
+                    if reader.peek() == Some(b'"') {
+                        let value = reader.parse_string()?;
+                        config.sync_branch =
+                            (!value.trim().is_empty()).then_some(value.trim().to_string());
+                    } else {
+                        reader.skip_value(0)?;
+                        config.sync_branch = None;
                     }
                 }
                 "sidebar_width" => {
@@ -451,6 +493,7 @@ mod tests {
             last_folder: Some(PathBuf::from("/tmp/my notes")),
             sidebar_width: 321.5,
             preview_ratio: 0.65,
+            ..Config::default()
         };
         let json = config.to_json();
         assert_eq!(
@@ -536,6 +579,7 @@ mod tests {
             last_folder: Some(PathBuf::from("/home/user/notes")),
             sidebar_width: 410.0,
             preview_ratio: 0.7,
+            ..Config::default()
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);
@@ -616,6 +660,63 @@ mod tests {
                 ..Config::default()
             })
         );
+    }
+
+    #[test]
+    fn sync_fields_round_trip_and_malformed_values_become_none() {
+        let config = Config {
+            sync_remote: Some("git@github.com:org/notes.git".to_string()),
+            sync_branch: Some("main".to_string()),
+            ..Config::default()
+        };
+        let json = config.to_json();
+        assert!(json.contains("\"sync_remote\":\"git@github.com:org/notes.git\""));
+        assert!(json.contains("\"sync_branch\":\"main\""));
+        assert_eq!(Config::from_json(&json), Some(config));
+
+        let remote_only = Config {
+            sync_remote: Some("https://example.com/notes.git".to_string()),
+            ..Config::default()
+        };
+        let json = remote_only.to_json();
+        assert!(json.contains("\"sync_remote\":\"https://example.com/notes.git\""));
+        assert!(!json.contains("sync_branch"));
+        assert_eq!(Config::from_json(&json), Some(remote_only));
+
+        let branch_only = Config {
+            sync_branch: Some("dev".to_string()),
+            ..Config::default()
+        };
+        let json = branch_only.to_json();
+        assert!(!json.contains("sync_remote"));
+        assert_eq!(Config::from_json(&json), Some(branch_only));
+
+        let defaults = Config::from_json(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(defaults.sync_remote, None);
+        assert_eq!(defaults.sync_branch, None);
+
+        let malformed = Config::from_json(
+            r#"{"theme":"light","sync_remote":42,"sync_branch":true,"language":"tr"}"#,
+        )
+        .unwrap();
+        assert_eq!(malformed.theme, ThemeKind::Light);
+        assert_eq!(malformed.language, Language::Turkish);
+        assert_eq!(malformed.sync_remote, None);
+        assert_eq!(malformed.sync_branch, None);
+
+        let nulls = Config::from_json(r#"{"sync_remote":null,"sync_branch":null}"#).unwrap();
+        assert_eq!(nulls.sync_remote, None);
+        assert_eq!(nulls.sync_branch, None);
+
+        let blanks = Config::from_json(r#"{"sync_remote":"   ","sync_branch":""}"#).unwrap();
+        assert_eq!(blanks.sync_remote, None);
+        assert_eq!(blanks.sync_branch, None);
+
+        let escaped = Config {
+            sync_remote: Some("https://example.com/a\"b\\c".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(Config::from_json(&escaped.to_json()), Some(escaped));
     }
 
     #[test]

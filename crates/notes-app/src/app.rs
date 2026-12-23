@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,10 +17,10 @@ use gpui::{
     Stateful, StyledText, Subscription, Window, canvas, div, px,
 };
 use notes_core::{
-    Block, CoreError, Document, ExportOptions, Inline, SearchHit, Workspace, document_to_csv,
-    document_to_docx, document_to_pdf_with_options, document_to_pptx, document_to_xlsx, parse_csv,
-    parse_docx, parse_html, parse_markdown, parse_pptx, parse_xlsx_with_region,
-    xlsx_region_for_language,
+    Block, CoreError, Document, ExportOptions, GitSync, Inline, SearchHit, SyncStatus, Workspace,
+    document_to_csv, document_to_docx, document_to_pdf_with_options, document_to_pptx,
+    document_to_xlsx, parse_csv, parse_docx, parse_html, parse_markdown, parse_pptx,
+    parse_xlsx_with_region, xlsx_region_for_language,
 };
 
 use crate::config::{
@@ -161,6 +161,7 @@ enum Modal {
         x: f32,
         y: f32,
     },
+    SyncRemote,
 }
 
 pub struct AppShell {
@@ -1228,6 +1229,9 @@ impl AppShell {
                         cx.notify();
                     }
                 }
+                PaletteAction::ConfigureSync => self.open_sync_remote_modal(window, cx),
+                PaletteAction::SyncNow => self.start_sync_now(window, cx),
+                PaletteAction::SyncStatus => self.show_sync_status(window, cx),
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
@@ -2454,6 +2458,21 @@ impl AppShell {
             return;
         };
         let name = self.prompt_value(cx).unwrap_or_default().trim().to_string();
+        if matches!(modal, Modal::SyncRemote) {
+            if name.is_empty() {
+                self.last_error = Some(tr(self.language, TextKey::SyncRemoteEmpty).to_string());
+                cx.notify();
+                return;
+            }
+            if notes_core::has_embedded_credentials(&name) {
+                self.last_error =
+                    Some(tr(self.language, TextKey::SyncRemoteHasCredentials).to_string());
+                cx.notify();
+                return;
+            }
+            self.submit_sync_remote(name, window, cx);
+            return;
+        }
         if name.is_empty() {
             self.last_error = Some(tr(self.language, TextKey::NameCannotBeEmpty).to_string());
             cx.notify();
@@ -2474,7 +2493,167 @@ impl AppShell {
             | Modal::UnsavedBulkClose { .. }
             | Modal::UnsavedQuit
             | Modal::DeletePdfPage { .. } => {}
+            Modal::SyncRemote => {}
         }
+    }
+
+    fn open_sync_remote_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_root().is_none() {
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
+            cx.notify();
+            return;
+        }
+        let initial = self.config.sync_remote.clone().unwrap_or_default();
+        self.open_text_modal(Modal::SyncRemote, &initial, window, cx);
+    }
+
+    fn submit_sync_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root() else {
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
+            cx.notify();
+            return;
+        };
+        self.modal = None;
+        self.prompt_input = None;
+        self.last_error = None;
+        self.restore_focus(window, cx);
+
+        self.config.sync_remote = Some(remote.clone());
+        if let Err(err) = self.config.save() {
+            self.last_error = Some(tr_args(
+                self.language,
+                TextKey::CouldNotSaveConfig,
+                &[&err.to_string()],
+            ));
+            cx.notify();
+            return;
+        }
+        let branch = self.config.sync_branch.clone();
+        self.status_message = Some(tr(self.language, TextKey::SyncConfiguring).to_string());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    GitSync::new(root)
+                        .configure_remote(&remote, branch.as_deref())
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(()) => {
+                        this.last_error = None;
+                        this.status_message =
+                            Some(tr(this.language, TextKey::SyncRemoteConfigured).to_string());
+                    }
+                    Err(err) => {
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::SyncConfigureFailed,
+                            &[&err],
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root() else {
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
+            cx.notify();
+            return;
+        };
+        let Some(remote) = self
+            .config
+            .sync_remote
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            self.last_error = Some(tr(self.language, TextKey::SyncNotConfigured).to_string());
+            cx.notify();
+            return;
+        };
+        let branch = self.config.sync_branch.clone();
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let message = format!("Notes sync: {seconds}");
+        self.last_error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    GitSync::new(root)
+                        .sync_now(&remote, branch.as_deref(), &message)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        this.last_error = None;
+                        let changed = outcome.committed || outcome.pulled || outcome.pushed;
+                        this.status_message = Some(
+                            tr(
+                                this.language,
+                                if changed {
+                                    TextKey::SyncComplete
+                                } else {
+                                    TextKey::SyncNothingToSync
+                                },
+                            )
+                            .to_string(),
+                        );
+                        this.refresh_tree(cx);
+                    }
+                    Err(err) => {
+                        this.last_error =
+                            Some(tr_args(this.language, TextKey::SyncFailed, &[&err]));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_sync_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root() else {
+            self.last_error = Some(tr(self.language, TextKey::OpenFolderFirst).to_string());
+            cx.notify();
+            return;
+        };
+        self.last_error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { GitSync::new(root).status().map_err(|err| err.to_string()) })
+                .await;
+            this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(status) => {
+                        this.last_error = None;
+                        this.status_message = Some(sync_status_message(this.language, &status));
+                    }
+                    Err(err) => {
+                        this.last_error =
+                            Some(tr_args(this.language, TextKey::SyncStatusFailed, &[&err]));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn create_new_file(
@@ -3963,6 +4142,10 @@ impl AppShell {
                 tr(language, TextKey::PdfTextTitle).to_string(),
                 tr_args(language, TextKey::PdfTextPrompt, &[&page.to_string()]),
             ),
+            Modal::SyncRemote => (
+                tr(language, TextKey::SyncConfigureTitle).to_string(),
+                tr(language, TextKey::SyncConfigureMessage).to_string(),
+            ),
         };
 
         let mut card = div()
@@ -4005,7 +4188,8 @@ impl AppShell {
             | Modal::NewFolder { .. }
             | Modal::Rename { .. }
             | Modal::PdfNote { .. }
-            | Modal::PdfText { .. } => div()
+            | Modal::PdfText { .. }
+            | Modal::SyncRemote => div()
                 .flex()
                 .flex_row()
                 .justify_end()
@@ -4024,6 +4208,8 @@ impl AppShell {
                         tr(language, TextKey::Rename)
                     } else if matches!(modal, Modal::PdfNote { .. } | Modal::PdfText { .. }) {
                         tr(language, TextKey::AddButton)
+                    } else if matches!(modal, Modal::SyncRemote) {
+                        tr(language, TextKey::Save)
                     } else {
                         tr(language, TextKey::Create)
                     },
@@ -4264,6 +4450,32 @@ fn format_button(
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.apply_format_action(action, window, cx);
         }))
+}
+
+fn sync_status_message(language: Language, status: &SyncStatus) -> String {
+    if !status.is_repo {
+        return tr(language, TextKey::SyncStatusNotRepo).to_string();
+    }
+    let Some(remote) = status.remote.as_deref() else {
+        return tr(language, TextKey::SyncStatusNotConfigured).to_string();
+    };
+    let repo_label = tr(language, TextKey::SyncRepoLabel);
+    let branch = status.branch.clone().unwrap_or_else(|| "-".to_string());
+    let dirty = tr(
+        language,
+        if status.dirty {
+            TextKey::SyncDirtyYes
+        } else {
+            TextKey::SyncDirtyNo
+        },
+    );
+    let ahead = status.ahead.to_string();
+    let behind = status.behind.to_string();
+    tr_args(
+        language,
+        TextKey::SyncStatusSummary,
+        &[repo_label, &branch, remote, dirty, &ahead, &behind],
+    )
 }
 
 fn open_error_message(language: Language, path: &Path, err: &CoreError) -> String {
@@ -5272,5 +5484,51 @@ mod tests {
         );
         assert!(pdf.contains("pdftoppm"));
         assert!(pdf.contains("poppler-utils"));
+    }
+
+    #[test]
+    fn sync_status_messages_cover_unconfigured_repo_and_summary() {
+        let no_repo = SyncStatus {
+            is_repo: false,
+            branch: None,
+            remote: None,
+            dirty: false,
+            ahead: 0,
+            behind: 0,
+        };
+        assert_eq!(
+            sync_status_message(Language::English, &no_repo),
+            "Not a git repository"
+        );
+        let unconfigured = SyncStatus {
+            is_repo: true,
+            branch: Some("main".to_string()),
+            remote: None,
+            dirty: false,
+            ahead: 0,
+            behind: 0,
+        };
+        assert_eq!(
+            sync_status_message(Language::German, &unconfigured),
+            "Synchronisierung nicht konfiguriert"
+        );
+        let configured = SyncStatus {
+            is_repo: true,
+            branch: Some("main".to_string()),
+            remote: Some("https://example.com/notes.git".to_string()),
+            dirty: true,
+            ahead: 2,
+            behind: 3,
+        };
+        let english = sync_status_message(Language::English, &configured);
+        assert!(english.contains("Branch: main"));
+        assert!(english.contains("Remote: https://example.com/notes.git"));
+        assert!(english.contains("Dirty: yes"));
+        assert!(english.contains("Ahead: 2"));
+        assert!(english.contains("Behind: 3"));
+        let german = sync_status_message(Language::German, &configured);
+        assert!(german.contains("Geändert: ja"));
+        assert!(german.contains("Voraus: 2"));
+        assert!(german.contains("Zurück: 3"));
     }
 }
