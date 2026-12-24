@@ -128,7 +128,7 @@ fn apply_preview_drag(start_ratio: f32, delta_x: f32, available_width: f32) -> f
 struct OfficeVisualState {
     /// Workspace-relative source document path.
     source: PathBuf,
-    /// Absolute cached PDF produced by LibreOffice.
+    /// Absolute cached PDF produced by the bundled Office renderer.
     pdf_path: PathBuf,
 }
 

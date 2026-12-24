@@ -25,9 +25,6 @@ pub enum CoreError {
     PdfToolMissing(String),
     /// A required external tool (such as `git`) is missing.
     GitToolMissing(String),
-    /// An optional LibreOffice converter for high-fidelity visual previews of
-    /// Office documents is missing.
-    OfficeToolMissing(String),
     /// An optional workspace sync operation failed.
     Sync(String),
     /// A page number is outside the document's valid page range.
@@ -50,9 +47,6 @@ impl fmt::Display for CoreError {
             Self::AlreadyExists(path) => write!(f, "path already exists: {path}"),
             Self::PdfToolMissing(tool) => write!(f, "required PDF tool is missing: {tool}"),
             Self::GitToolMissing(tool) => write!(f, "required tool is missing: {tool}"),
-            Self::OfficeToolMissing(tool) => {
-                write!(f, "required Office preview tool is missing: {tool}")
-            }
             Self::Sync(message) => write!(f, "sync error: {message}"),
             Self::InvalidPage(page) => write!(f, "page number out of range: {page}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),

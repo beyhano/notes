@@ -2,8 +2,9 @@
 resolver = "3"
 members = ["crates/notes-core", "crates/notes-app"]
 
-# Required by WordCraft's craft-pdf PDF writer: its vendored Krilla backend is
-# published from craft-libs and must be patched in at the workspace root
-# because Cargo does not propagate a dependency's `[patch]` table.
+# Required by WordCraft/GridCraft/DeckCraft's craft-pdf PDF writers: their
+# vendored Krilla backend is published from craft-libs (identical vendor/krilla
+# across these revisions) and must be patched in at the workspace root because
+# Cargo does not propagate a dependency's `[patch]` table.
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }

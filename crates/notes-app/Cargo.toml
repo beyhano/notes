@@ -8,4 +8,4 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 notes-core = { path = "../notes-core" }
 notify = "9.0.1"
-unicode-segmentation = "1.14.0"
+unicode-segmentation = "1.13.3"

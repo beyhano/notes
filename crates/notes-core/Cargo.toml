@@ -7,10 +7,12 @@ edition = "2024"
 craft-docx = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
 craft-pptx = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
 craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "29dec5a8d40cf396dab9d3b0e46ba917be389e55" }
+deckcraft-engine = { git = "https://github.com/storytold/deckcraft", rev = "e26adcac8c633d4c84476c1c86a93edc62b5c6d6" }
 encoding_rs = "0.8.44"
 flate2 = "1.1.11"
 gridcraft-calc = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
 gridcraft-core = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
+gridcraft-engine = { git = "https://github.com/storytold/gridcraft", rev = "75bd528a468fd42a1ad2855fd82a1d691c35bcec" }
 gridcraft-functions = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
 gridcraft-model = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
 gridcraft-numfmt = { git = "https://github.com/storytold/gridcraft", rev = "c69c968a3e53e4b52e2030fbda79f2b47fd29e51" }
@@ -22,6 +24,7 @@ markup5ever_rcdom = "0.40.1"
 png = "0.18.1"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.43.0"
+serde_json = "1"
 subsetter = "0.2.6"
 ttf-parser = "0.25.1"
 wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "c2505f8a8c3a44487e91463ef76d77134bc4fff4" }
