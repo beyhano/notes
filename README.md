@@ -112,6 +112,31 @@ cargo test --workspace
 cargo build -p notes
 ```
 
+## Packaging and releases
+
+Releases are built by `.github/workflows/release.yml`:
+
+- Pushing a `v*` tag (for example `v0.1.0`) builds and publishes `Notes-0.1.0-x86_64.AppImage` and `Notes-Setup-0.1.0.exe` in a GitHub Release.
+- Manual `workflow_dispatch` runs attach the same artifacts to the workflow run with a `-dev.<run_number>` version suffix; they do not create a Release.
+
+Linux AppImage (x86_64):
+
+```sh
+cargo build --release -p notes
+./packaging/linux/build-appimage.sh
+```
+
+Requires `appimagetool` on `PATH` or via `APPIMAGE_TOOL`; set `APPIMAGE_EXTRACT_AND_RUN=1` when using an appimagetool AppImage without FUSE. The version defaults to `crates/notes-app/Cargo.toml` and can be overridden with `APP_VERSION` or the first argument. Output: `dist/linux/Notes-<version>-x86_64.AppImage`. The AppImage relies on system Wayland/X11/xkb libraries (they are not bundled) and is built on Ubuntu 22.04 for glibc compatibility.
+
+Windows installer (per-user x64):
+
+```powershell
+cargo build --release -p notes
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 packaging\windows\notes.iss
+```
+
+Requires Inno Setup 6 and a release `target\release\notes.exe`. Output: `dist\windows\Notes-Setup-<version>.exe`. Installs per user (`{autopf}\Notes`, no admin), creates a Start Menu shortcut, and offers an optional desktop shortcut.
+
 ## Known Limitations
 
 - The app is fully local by default: no accounts, no authentication requirement, and no network calls. Optional Git sync is opt-in via the command palette, uses only the system `git` CLI, and is never automatic; local editing, previews, search, and exports are unaffected when sync is unconfigured or `git` is missing.
