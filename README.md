@@ -119,6 +119,17 @@ Releases are built by `.github/workflows/release.yml`:
 - Pushing a `v*` tag (for example `v0.1.0`) builds and publishes `Notes-0.1.0-x86_64.AppImage` and `Notes-Setup-0.1.0.exe` in a GitHub Release.
 - Manual `workflow_dispatch` runs attach the same artifacts to the workflow run with a `-dev.<run_number>` version suffix; they do not create a Release.
 
+`scripts/release.sh` automates the whole release flow from a clean working tree: it optionally bumps the version in `crates/notes-app/Cargo.toml` and `Cargo.lock`, runs `cargo fmt --check`, clippy, tests and a build, commits the bump as `chore(release): vX.Y.Z`, creates an annotated `vX.Y.Z` tag, and pushes the branch and tag so Actions builds both installers:
+
+```sh
+./scripts/release.sh patch            # bump 0.1.0 -> 0.1.1, commit, tag, push
+./scripts/release.sh 0.2.0 --wait     # explicit version, wait for the Actions run (needs gh)
+./scripts/release.sh --dry-run        # show planned actions only
+./scripts/release.sh patch --no-push  # create commit and tag locally only
+```
+
+Options: `--dry-run`, `--no-push`, `--no-checks`, `--wait` (uses `gh run watch`), `-h/--help`.
+
 Linux AppImage (x86_64):
 
 ```sh
