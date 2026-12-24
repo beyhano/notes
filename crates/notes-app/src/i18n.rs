@@ -311,6 +311,18 @@ pub enum TextKey {
     SyncRepoLabel,
     SyncDirtyYes,
     SyncDirtyNo,
+    CommandCheckForUpdates,
+    CommandInstallUpdate,
+    StatusCheckingForUpdates,
+    StatusUpdateUpToDate,
+    StatusUpdateAvailable,
+    StatusUpdateCheckFailed,
+    StatusUpdateDownloading,
+    StatusUpdateInstalledRestart,
+    StatusUpdateDownloadedTo,
+    StatusUpdateInstallerStarted,
+    StatusUpdateInstallFailed,
+    StatusNoUpdateToInstall,
 }
 
 /// Returns the translated string for `key` in `lang`.
@@ -1698,6 +1710,74 @@ pub fn tr(lang: Language, key: TextKey) -> &'static str {
             Language::Turkish => "hayır",
             Language::German => "nein",
         },
+        TextKey::CommandCheckForUpdates => match lang {
+            Language::English => "Check for Updates…",
+            Language::Turkish => "Güncellemeleri Denetle…",
+            Language::German => "Nach Updates suchen…",
+        },
+        TextKey::CommandInstallUpdate => match lang {
+            Language::English => "Install Update",
+            Language::Turkish => "Güncellemeyi Kur",
+            Language::German => "Update installieren",
+        },
+        TextKey::StatusCheckingForUpdates => match lang {
+            Language::English => "Checking for updates…",
+            Language::Turkish => "Güncellemeler denetleniyor…",
+            Language::German => "Updates werden gesucht…",
+        },
+        TextKey::StatusUpdateUpToDate => match lang {
+            Language::English => "Notes is up to date",
+            Language::Turkish => "Notes güncel",
+            Language::German => "Notes ist auf dem neuesten Stand",
+        },
+        TextKey::StatusUpdateAvailable => match lang {
+            Language::English => "Update available: v{0}",
+            Language::Turkish => "Güncelleme mevcut: v{0}",
+            Language::German => "Update verfügbar: v{0}",
+        },
+        TextKey::StatusUpdateCheckFailed => match lang {
+            Language::English => "Could not check for updates: {0}",
+            Language::Turkish => "Güncellemeler denetlenemedi: {0}",
+            Language::German => "Updates konnten nicht gesucht werden: {0}",
+        },
+        TextKey::StatusUpdateDownloading => match lang {
+            Language::English => "Downloading update…",
+            Language::Turkish => "Güncelleme indiriliyor…",
+            Language::German => "Update wird heruntergeladen…",
+        },
+        TextKey::StatusUpdateInstalledRestart => match lang {
+            Language::English => "Update v{0} installed. Restart Notes to use it.",
+            Language::Turkish => {
+                "Güncelleme v{0} kuruldu. Kullanmak için Notes'u yeniden başlatın."
+            }
+            Language::German => {
+                "Update v{0} installiert. Starten Sie Notes neu, um es zu verwenden."
+            }
+        },
+        TextKey::StatusUpdateDownloadedTo => match lang {
+            Language::English => "Update v{0} downloaded to {1}",
+            Language::Turkish => "Güncelleme v{0} şuraya indirildi: {1}",
+            Language::German => "Update v{0} heruntergeladen nach {1}",
+        },
+        TextKey::StatusUpdateInstallerStarted => match lang {
+            Language::English => "Update v{0} installer started. Notes will quit so it can finish.",
+            Language::Turkish => {
+                "Güncelleme v{0} yükleyicisi başlatıldı. Tamamlanabilmesi için Notes kapanacak."
+            }
+            Language::German => {
+                "Update v{0}-Installer gestartet. Notes wird beendet, damit er fertigstellen kann."
+            }
+        },
+        TextKey::StatusUpdateInstallFailed => match lang {
+            Language::English => "Could not install update: {0}",
+            Language::Turkish => "Güncelleme kurulamadı: {0}",
+            Language::German => "Update konnte nicht installiert werden: {0}",
+        },
+        TextKey::StatusNoUpdateToInstall => match lang {
+            Language::English => "No update is available to install",
+            Language::Turkish => "Kurulacak güncelleme yok",
+            Language::German => "Kein Update zur Installation verfügbar",
+        },
     }
 }
 
@@ -2005,6 +2085,18 @@ mod tests {
         TextKey::SyncRepoLabel,
         TextKey::SyncDirtyYes,
         TextKey::SyncDirtyNo,
+        TextKey::CommandCheckForUpdates,
+        TextKey::CommandInstallUpdate,
+        TextKey::StatusCheckingForUpdates,
+        TextKey::StatusUpdateUpToDate,
+        TextKey::StatusUpdateAvailable,
+        TextKey::StatusUpdateCheckFailed,
+        TextKey::StatusUpdateDownloading,
+        TextKey::StatusUpdateInstalledRestart,
+        TextKey::StatusUpdateDownloadedTo,
+        TextKey::StatusUpdateInstallerStarted,
+        TextKey::StatusUpdateInstallFailed,
+        TextKey::StatusNoUpdateToInstall,
     ];
 
     fn placeholders(text: &str) -> Vec<String> {

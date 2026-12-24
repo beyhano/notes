@@ -1,10 +1,11 @@
 //! Persistent application configuration stored as a tiny JSON document.
 //!
 //! The format is intentionally limited to:
-//! `{"theme":"dark","language":"en","last_folder":"/path/to/notes","sync_remote":"https://host/repo.git","sync_branch":"main","sidebar_width":240,"preview_ratio":0.5}`
+//! `{"theme":"dark","language":"en","last_folder":"/path/to/notes","sync_remote":"https://host/repo.git","sync_branch":"main","sidebar_width":240,"preview_ratio":0.5,"update_check_on_startup":true}`
 //! so the app can avoid pulling in a serialization dependency. `sync_remote`
 //! and `sync_branch` are optional Git sync settings (never credentials);
-//! the app stays fully local when they are absent.
+//! `update_check_on_startup` controls the single optional startup request to
+//! the public GitHub Releases API and defaults to `true` when absent.
 
 use std::env;
 use std::fs;
@@ -53,6 +54,8 @@ pub struct Config {
     pub sync_branch: Option<String>,
     pub sidebar_width: f32,
     pub preview_ratio: f32,
+    /// Whether to check public GitHub Releases for a newer version on startup.
+    pub update_check_on_startup: bool,
 }
 
 impl Default for Config {
@@ -65,6 +68,7 @@ impl Default for Config {
             sync_branch: None,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             preview_ratio: DEFAULT_PREVIEW_RATIO,
+            update_check_on_startup: true,
         }
     }
 }
@@ -160,9 +164,14 @@ impl Config {
             output.push('"');
         }
         output.push_str(&format!(
-            ",\"sidebar_width\":{},\"preview_ratio\":{}",
+            ",\"sidebar_width\":{},\"preview_ratio\":{},\"update_check_on_startup\":{}",
             clamp_sidebar_width(self.sidebar_width),
-            clamp_preview_ratio(self.preview_ratio)
+            clamp_preview_ratio(self.preview_ratio),
+            if self.update_check_on_startup {
+                "true"
+            } else {
+                "false"
+            }
         ));
         output.push_str("}\n");
         output
@@ -239,6 +248,16 @@ impl Config {
                 "preview_ratio" => {
                     let value = reader.parse_number()?;
                     config.preview_ratio = clamp_preview_ratio(value);
+                }
+                "update_check_on_startup" => {
+                    if reader.try_consume(b"true") {
+                        config.update_check_on_startup = true;
+                    } else if reader.try_consume(b"false") {
+                        config.update_check_on_startup = false;
+                    } else {
+                        reader.skip_value(0)?;
+                        config.update_check_on_startup = true;
+                    }
                 }
                 _ => reader.skip_value(0)?,
             }
@@ -498,7 +517,7 @@ mod tests {
         let json = config.to_json();
         assert_eq!(
             json.trim(),
-            r#"{"theme":"light","language":"tr","last_folder":"/tmp/my notes","sidebar_width":321.5,"preview_ratio":0.65}"#
+            r#"{"theme":"light","language":"tr","last_folder":"/tmp/my notes","sidebar_width":321.5,"preview_ratio":0.65,"update_check_on_startup":true}"#
         );
         assert_eq!(Config::from_json(&json), Some(config));
     }
@@ -513,7 +532,7 @@ mod tests {
         let json = config.to_json();
         assert_eq!(
             json.trim(),
-            r#"{"theme":"dark","language":"en","sidebar_width":240,"preview_ratio":0.5}"#
+            r#"{"theme":"dark","language":"en","sidebar_width":240,"preview_ratio":0.5,"update_check_on_startup":true}"#
         );
         assert_eq!(Config::from_json(&json), Some(config));
     }
@@ -717,6 +736,37 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(Config::from_json(&escaped.to_json()), Some(escaped));
+    }
+
+    #[test]
+    fn update_check_preference_round_trips_and_defaults_true() {
+        let disabled = Config {
+            update_check_on_startup: false,
+            ..Config::default()
+        };
+        let json = disabled.to_json();
+        assert!(json.contains("\"update_check_on_startup\":false"));
+        assert_eq!(Config::from_json(&json), Some(disabled));
+
+        let missing = Config::from_json(r#"{"theme":"light"}"#).unwrap();
+        assert!(missing.update_check_on_startup);
+
+        let malformed_value = Config::from_json(
+            r#"{"theme":"light","update_check_on_startup":"yes","language":"de"}"#,
+        )
+        .unwrap();
+        assert_eq!(malformed_value.language, Language::German);
+        assert!(malformed_value.update_check_on_startup);
+
+        let numeric_value =
+            Config::from_json(r#"{"theme":"light","update_check_on_startup":0}"#).unwrap();
+        assert!(numeric_value.update_check_on_startup);
+
+        let explicit_true = Config::from_json(r#"{"update_check_on_startup":true}"#).unwrap();
+        assert!(explicit_true.update_check_on_startup);
+
+        let explicit_false = Config::from_json(r#"{"update_check_on_startup":false}"#).unwrap();
+        assert!(!explicit_false.update_check_on_startup);
     }
 
     #[test]

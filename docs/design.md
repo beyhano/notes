@@ -71,6 +71,7 @@
 | D38 | Office→PDF export reuses the high-fidelity conversion (WordCraft/GridCraft/DeckCraft cached PDF), structural export only as fallback | Structural IR PDF export for Office files | Exporting an opened Office file must preserve the original form (tables/spans/images/stamps); the structural exporter flattens and drops layout, which users see as corrupting the original document. |
 | D39 | Adopt GridCraft engine for XLSX and DeckCraft engine for PPTX visual rendering/PDF export; drop LibreOffice path entirely | LibreOffice for XLSX/PPTX; structural-only | Both engines are open source, pure Rust, and already part of the storytold ecosystem; they remove the optional system LibreOffice dependency and render spreadsheets/slides faithfully in-process. |
 | D40 | Release packaging: Linux x86_64 AppImage (AppDir + appimagetool) and Windows x64 per-user Inno Setup installer, built by GitHub Actions on tag/dispatch; `scripts/release.sh` bumps version, validates, commits, tags and pushes | Manual per-machine builds only; MSI/MSIX packaging | Gives non-developers one-file downloads for both platforms; GitHub runners supply OS-specific toolchains, and the installer/AppImage scripts stay small and reproducible locally; the release script makes cutting a release one command. |
+| D41 | Free auto-update via public GitHub Releases API (unauthenticated): startup background check, palette Check/Install Update; AppImage self-replace, Windows silent setup, structural/downloaded fallback | Paid update services; Tauri updater; manual downloads only | Public repo releases are free and need no token; unauthenticated API is rate-limit-safe for a desktop app; per-platform safe install paths keep user control and offline default intact except one check request (configurable off). |
 | D29 | In-app PDF export for documents via IR → lopdf layout engine with subsetted Noto Sans fonts | External LibreOffice/converter; HTML print | No external runtime dependency; reuses the shared IR and subset/Type0 font stack; layout is intentionally simple (wrapping, headings, lists, code, tables) with placeholder images and non-clickable links. |
 
 ## Architecture
@@ -175,7 +176,7 @@ Case-insensitive substring search across text files in the workspace; results ar
 - Edge cases: binary file → "not text" notice; empty file; files > 2 MB open read-only with a notice; saving to a deleted/renamed path reports an error; the same file cannot be opened in two tabs (focus existing tab); PDF page bounds; paths with `..` rejected.
 - Saving is atomic: write to a temporary file then rename. On failure the tab stays dirty and an error is shown.
 - Window close with dirty tabs shows a warning modal; `QuitMode::LastWindowClosed`.
-- Security: no `unsafe`; no script execution; no writes outside the workspace; no network calls in MVP.
+- Security: no `unsafe`; no script execution; no writes outside the workspace; no network calls except the optional GitHub Releases update check (which contacts only `api.github.com`/GitHub release downloads and can be disabled via config), local images/links, and explicit Git sync.
 
 ## Testing
 

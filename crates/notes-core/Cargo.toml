@@ -24,8 +24,11 @@ markup5ever_rcdom = "0.40.1"
 png = "0.18.1"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.43.0"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 subsetter = "0.2.6"
 ttf-parser = "0.25.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "c2505f8a8c3a44487e91463ef76d77134bc4fff4" }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

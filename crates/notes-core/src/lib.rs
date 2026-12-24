@@ -14,6 +14,7 @@ pub mod office_preview;
 pub mod pdf;
 pub mod pdf_edit;
 pub mod sync;
+pub mod updates;
 pub mod workspace;
 
 pub use csv::{MAX_CSV_COLUMNS, MAX_CSV_ROWS, parse_csv};
@@ -44,6 +45,12 @@ pub use pdf_edit::{
 pub use sync::{
     GitSync, MAX_GIT_ERROR_CHARS, SyncOutcome, SyncStatus, has_embedded_credentials,
     parse_ahead_behind, parse_branch, sanitize_remote, truncate_stderr,
+};
+pub use updates::{
+    AvailableUpdate, InstallOutcome, UpdateAsset, UpdatePlatform, check_for_update,
+    current_platform, download_update, install_update, is_newer_version, normalize_version,
+    parse_latest_release, parse_sha256_digest, sanitize_asset_name, select_asset,
+    update_user_agent, updates_directory, validate_asset_url,
 };
 pub use workspace::{
     DirEntry, LocalFsBackend, MAX_BINARY_FILE_BYTES, MAX_TEXT_FILE_BYTES, READ_HARD_LIMIT_BYTES,

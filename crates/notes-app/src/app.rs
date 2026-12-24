@@ -230,6 +230,9 @@ pub struct AppShell {
     theme: Theme,
     language: Language,
     config: Config,
+    update_available: Option<notes_core::AvailableUpdate>,
+    update_checking: bool,
+    update_installing: bool,
     sidebar_visible: bool,
     sidebar_width: f32,
     sidebar_view: SidebarView,
@@ -432,6 +435,9 @@ impl AppShell {
             theme,
             language,
             config,
+            update_available: None,
+            update_checking: false,
+            update_installing: false,
             sidebar_visible: true,
             sidebar_width,
             sidebar_view: SidebarView::Files,
@@ -478,6 +484,13 @@ impl AppShell {
                     &[&folder.display().to_string()],
                 ));
             }
+        }
+
+        if shell.config.update_check_on_startup
+            && !cfg!(test)
+            && std::env::var_os("NOTES_DISABLE_UPDATE_CHECK").is_none()
+        {
+            shell.start_update_check(window, cx, false);
         }
 
         window.focus(&shell.focus_handle, cx);
@@ -1413,6 +1426,10 @@ impl AppShell {
                 PaletteAction::ConfigureSync => self.open_sync_remote_modal(window, cx),
                 PaletteAction::SyncNow => self.start_sync_now(window, cx),
                 PaletteAction::SyncStatus => self.show_sync_status(window, cx),
+                PaletteAction::CheckForUpdates => {
+                    self.start_update_check(window, cx, true);
+                }
+                PaletteAction::InstallUpdate => self.request_install_update(window, cx),
                 PaletteAction::SetLanguage(language) => {
                     self.set_language(language, cx);
                 }
@@ -2890,6 +2907,187 @@ impl AppShell {
         })
         .detach();
         cx.notify();
+    }
+
+    fn start_update_check(&mut self, window: &mut Window, cx: &mut Context<Self>, manual: bool) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.last_error = None;
+            self.status_message =
+                Some(tr(self.language, TextKey::StatusCheckingForUpdates).to_string());
+            cx.notify();
+        }
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    notes_core::check_for_update(&current_version).map_err(|err| err.to_string())
+                })
+                .await;
+            this.update_in(cx, |this, _window, cx| {
+                this.update_checking = false;
+                match result {
+                    Ok(Some(update)) => {
+                        let message = tr_args(
+                            this.language,
+                            TextKey::StatusUpdateAvailable,
+                            &[&update.version],
+                        );
+                        this.update_available = Some(update);
+                        if manual {
+                            this.last_error = None;
+                            this.status_message = Some(message);
+                        } else if this.last_error.is_none() && this.status_message.is_none() {
+                            this.status_message = Some(message);
+                        }
+                    }
+                    Ok(None) => {
+                        this.update_available = None;
+                        if manual {
+                            this.last_error = None;
+                            this.status_message =
+                                Some(tr(this.language, TextKey::StatusUpdateUpToDate).to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            this.status_message = None;
+                            this.last_error = Some(tr_args(
+                                this.language,
+                                TextKey::StatusUpdateCheckFailed,
+                                &[&bounded_update_error(&err)],
+                            ));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn request_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_installing || self.update_checking {
+            return;
+        }
+        if let Some(update) = self.update_available.clone() {
+            self.begin_install_update(update, window, cx);
+            return;
+        }
+        self.update_checking = true;
+        self.last_error = None;
+        self.status_message =
+            Some(tr(self.language, TextKey::StatusCheckingForUpdates).to_string());
+        cx.notify();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    notes_core::check_for_update(&current_version).map_err(|err| err.to_string())
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.update_checking = false;
+                match result {
+                    Ok(Some(update)) => {
+                        this.update_available = Some(update.clone());
+                        this.begin_install_update(update, window, cx);
+                    }
+                    Ok(None) => {
+                        this.update_available = None;
+                        this.status_message = None;
+                        this.last_error =
+                            Some(tr(this.language, TextKey::StatusNoUpdateToInstall).to_string());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.status_message = None;
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::StatusUpdateCheckFailed,
+                            &[&bounded_update_error(&err)],
+                        ));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn begin_install_update(
+        &mut self,
+        update: notes_core::AvailableUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.last_error = None;
+        self.status_message = Some(tr(self.language, TextKey::StatusUpdateDownloading).to_string());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        notes_core::install_update(&update).map_err(|err| err.to_string())
+                    })
+                    .await;
+            this.update_in(cx, |this, _window, cx| {
+                this.update_installing = false;
+                match result {
+                    Ok(notes_core::InstallOutcome::RestartRequired { version }) => {
+                        this.last_error = None;
+                        this.status_message = Some(tr_args(
+                            this.language,
+                            TextKey::StatusUpdateInstalledRestart,
+                            &[&version],
+                        ));
+                        cx.notify();
+                    }
+                    Ok(notes_core::InstallOutcome::Downloaded { path, version }) => {
+                        let path_text = path.display().to_string();
+                        this.last_error = None;
+                        this.status_message = Some(tr_args(
+                            this.language,
+                            TextKey::StatusUpdateDownloadedTo,
+                            &[&version, &path_text],
+                        ));
+                        cx.notify();
+                    }
+                    Ok(notes_core::InstallOutcome::InstallerStarted { version }) => {
+                        this.last_error = None;
+                        this.status_message = Some(tr_args(
+                            this.language,
+                            TextKey::StatusUpdateInstallerStarted,
+                            &[&version],
+                        ));
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Err(err) => {
+                        this.status_message = None;
+                        this.last_error = Some(tr_args(
+                            this.language,
+                            TextKey::StatusUpdateInstallFailed,
+                            &[&bounded_update_error(&err)],
+                        ));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn create_new_file(
@@ -4690,6 +4888,22 @@ fn format_button(
         }))
 }
 
+const MAX_UPDATE_ERROR_CHARS: usize = 300;
+
+fn bounded_update_error(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= MAX_UPDATE_ERROR_CHARS {
+        return trimmed.to_string();
+    }
+    let mut output: String = trimmed.chars().take(MAX_UPDATE_ERROR_CHARS - 1).collect();
+    output.push('…');
+    output
+}
+
 fn sync_status_message(language: Language, status: &SyncStatus) -> String {
     if !status.is_repo {
         return tr(language, TextKey::SyncStatusNotRepo).to_string();
@@ -5926,5 +6140,15 @@ mod tests {
         assert!(german.contains("Geändert: ja"));
         assert!(german.contains("Voraus: 2"));
         assert!(german.contains("Zurück: 3"));
+    }
+
+    #[test]
+    fn update_errors_are_flattened_and_bounded() {
+        assert_eq!(bounded_update_error("  simple error  "), "simple error");
+        assert_eq!(bounded_update_error("line\nbreak\ttext"), "line break text");
+        let long = "x".repeat(MAX_UPDATE_ERROR_CHARS + 50);
+        let bounded = bounded_update_error(&long);
+        assert_eq!(bounded.chars().count(), MAX_UPDATE_ERROR_CHARS);
+        assert!(bounded.ends_with('…'));
     }
 }

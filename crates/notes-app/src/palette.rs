@@ -20,11 +20,13 @@ pub enum PaletteAction {
     ConfigureSync,
     SyncNow,
     SyncStatus,
+    CheckForUpdates,
+    InstallUpdate,
     SetLanguage(Language),
 }
 
 impl PaletteAction {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::OpenFolder,
         Self::ToggleTheme,
         Self::ToggleSidebar,
@@ -37,6 +39,8 @@ impl PaletteAction {
         Self::ConfigureSync,
         Self::SyncNow,
         Self::SyncStatus,
+        Self::CheckForUpdates,
+        Self::InstallUpdate,
         Self::SetLanguage(Language::English),
         Self::SetLanguage(Language::Turkish),
         Self::SetLanguage(Language::German),
@@ -56,6 +60,8 @@ impl PaletteAction {
             Self::ConfigureSync => tr(language, TextKey::CommandSyncConfigure).to_string(),
             Self::SyncNow => tr(language, TextKey::CommandSyncNow).to_string(),
             Self::SyncStatus => tr(language, TextKey::CommandSyncStatus).to_string(),
+            Self::CheckForUpdates => tr(language, TextKey::CommandCheckForUpdates).to_string(),
+            Self::InstallUpdate => tr(language, TextKey::CommandInstallUpdate).to_string(),
             Self::SetLanguage(target) => tr_args(
                 language,
                 TextKey::CommandSetLanguage,
@@ -173,15 +179,17 @@ mod tests {
     #[test]
     fn empty_query_lists_commands_then_sorted_files() {
         let items = filter_palette(Language::English, "", &files());
-        assert_eq!(items.len(), 19);
+        assert_eq!(items.len(), 21);
         assert_eq!(
-            &items[..15],
+            &items[..17],
             &[
+                PaletteItem::Command(PaletteAction::CheckForUpdates),
                 PaletteItem::Command(PaletteAction::ExportActiveCsv),
                 PaletteItem::Command(PaletteAction::ExportActiveDocx),
                 PaletteItem::Command(PaletteAction::ExportActivePdf),
                 PaletteItem::Command(PaletteAction::ExportActivePptx),
                 PaletteItem::Command(PaletteAction::ExportActiveXlsx),
+                PaletteItem::Command(PaletteAction::InstallUpdate),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::German)),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::English)),
                 PaletteItem::Command(PaletteAction::SetLanguage(Language::Turkish)),
@@ -194,7 +202,7 @@ mod tests {
                 PaletteItem::Command(PaletteAction::ToggleTheme),
             ]
         );
-        let file_titles: Vec<String> = items[15..]
+        let file_titles: Vec<String> = items[17..]
             .iter()
             .map(|item| item.title(Language::English))
             .collect();
@@ -300,6 +308,41 @@ mod tests {
         assert_eq!(
             PaletteAction::SyncStatus.label(Language::German),
             "Synchronisierung: Status anzeigen"
+        );
+    }
+
+    #[test]
+    fn update_command_labels_and_filtering() {
+        assert_eq!(
+            PaletteAction::CheckForUpdates.label(Language::English),
+            "Check for Updates…"
+        );
+        assert_eq!(
+            PaletteAction::CheckForUpdates.label(Language::Turkish),
+            "Güncellemeleri Denetle…"
+        );
+        assert_eq!(
+            PaletteAction::CheckForUpdates.label(Language::German),
+            "Nach Updates suchen…"
+        );
+        assert_eq!(
+            PaletteAction::InstallUpdate.label(Language::English),
+            "Install Update"
+        );
+        assert_eq!(
+            PaletteAction::InstallUpdate.label(Language::Turkish),
+            "Güncellemeyi Kur"
+        );
+        assert_eq!(
+            PaletteAction::InstallUpdate.label(Language::German),
+            "Update installieren"
+        );
+        assert_eq!(
+            filter_palette(Language::English, "update", &files()),
+            vec![
+                PaletteItem::Command(PaletteAction::CheckForUpdates),
+                PaletteItem::Command(PaletteAction::InstallUpdate),
+            ]
         );
     }
 

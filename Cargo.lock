@@ -5735,9 +5735,12 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "quick-xml 0.43.0",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subsetter",
  "ttf-parser",
+ "ureq",
  "wordcraft-engine",
  "zip",
 ]
